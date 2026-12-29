@@ -218,6 +218,16 @@ func (p *pool) forget(c *carrier) {
 
 func (c *carrier) close() { _ = c.hangUp() }
 
+// roundTrip is the shortest one that is known.
+func (c *carrier) roundTrip() time.Duration {
+	if h, ok := c.way.(*h2Way); ok && h.pace != nil {
+		if s, ok := h.pace.line.look(); ok && s.minRTT > 0 {
+			return min(c.rtt, s.minRTT)
+		}
+	}
+	return c.rtt
+}
+
 func (c *carrier) quic() bool { return strings.HasPrefix(c.addr, quicPrefix) }
 
 // suspect stops giving streams to a connection until it answers; p.mu is held.
@@ -362,6 +372,7 @@ func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, erro
 	if err != nil {
 		return nil, err
 	}
+	dialed := time.Since(start)
 	tune(raw)
 	w := &watchedConn{&batchConn{Conn: raw}, &watch{}}
 	browser := p.browser()
@@ -375,15 +386,16 @@ func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, erro
 		return nil, err
 	}
 	c.addr, c.browser, c.watch, c.local, c.bulk = addr, browser.Family, w.watch, raw.LocalAddr(), bulk // nobody else has it yet
+	c.rtt = time.Since(start) - dialed                                                                 // each of the two takes one round trip, or longer if a packet is lost
+	if dialed > c.rtt/10 {                                                                             // it was a real one
+		c.rtt = min(c.rtt, dialed)
+	}
 	return p.opened(c, start), nil
 }
 
 // opened makes a new connection ready for streams.
 func (p *pool) opened(c *carrier, start time.Time) *carrier {
 	took := time.Since(start)
-	if c.rtt = took / 2; c.quic() {
-		c.rtt = took
-	}
 	p.lastOpen.Store(int64(took))
 	p.event(Event{Kind: Connected, Address: c.addr, Browser: c.browser, Took: took})
 	c.freeAt, c.seen = time.Now(), wallClock()
@@ -819,7 +831,7 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if speed := max(from.down.speed(), from.up.speed()); speed*from.rtt.Seconds() > wideLine {
+	if speed := max(from.down.speed(), from.up.speed()); speed*from.roundTrip().Seconds() > wideLine {
 		p.wide = true
 	}
 	if m.big {
@@ -974,6 +986,9 @@ func (p *pool) enter(s *stream) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s.meter.stream = s
+	if c := s.carrier; c.bulk && !c.quic() && c.big > 0 { // there was nothing better, but there is or will be
+		go p.evacuate(c)
+	}
 }
 
 func (p *pool) release(c *carrier, m *meter) {

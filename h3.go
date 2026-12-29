@@ -539,7 +539,7 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 	h := (&http3.Transport{EnableDatagrams: true, DisableCompression: true}).NewClientConn(q)
 	way := &h3Way{quic: q, http: h, watch: w, browser: builtinBrowsers[0], name: p.cfg.Name, free: sync.OnceFunc(free),
 		remember: func(rtt time.Duration) { p.quicRTT.Store(int64(rtt)) }}
-	return p.opened(&carrier{addr: quicPrefix + addr, browser: BrowserChrome, watch: w, local: raw.LocalAddr(), hangUp: way.Close, way: way, binding: binding}, start), nil
+	return p.opened(&carrier{rtt: q.ConnectionStats().MinRTT, addr: quicPrefix + addr, browser: BrowserChrome, watch: w, local: raw.LocalAddr(), hangUp: way.Close, way: way, binding: binding}, start), nil
 }
 
 // quicPrefix tells an address for HTTP/3 from one for the usual HTTPS.

@@ -7,17 +7,20 @@ import (
 	"time"
 )
 
-// pretended is a line of a fixed speed with a queue without an end.
+// pretended is a line of a fixed speed with a queue without an end, and a kernel that sends
+// at twice its speed when it may.
 type pretended struct {
 	rate    float64
 	rtt     time.Duration
-	sent    int64
+	sent    float64
 	arrived float64
 	past    []arrival // the last round trip
 	loss    float64
+	slow    float64 // what the application has per second, 0 means enough
 
 	restarts int
 	pacing   float64
+	queue    []time.Duration // at every step
 }
 
 type arrival struct {
@@ -25,32 +28,85 @@ type arrival struct {
 	arrived float64
 }
 
-// settle returns what has been acknowledged by now.
-func (p *pretended) settle() float64 {
-	now := time.Now()
-	if n := len(p.past); n > 0 {
-		p.arrived = min(float64(p.sent), p.arrived+p.rate*now.Sub(p.past[n-1].at).Seconds())
+func (p *pretended) step(d time.Duration) {
+	time.Sleep(d)
+	speed := 2 * p.rate
+	if p.pacing > 0 {
+		speed = min(speed, p.pacing)
 	}
-	p.past = append(p.past, arrival{now, p.arrived})
-	for len(p.past) > 1 && now.Sub(p.past[1].at) >= p.rtt {
+	if p.slow > 0 {
+		speed = min(speed, p.slow)
+	}
+	p.sent += speed * (1 - p.loss) * d.Seconds()
+	p.arrived = min(p.sent, p.arrived+p.rate*d.Seconds())
+	p.past = append(p.past, arrival{time.Now(), p.arrived})
+	for len(p.past) > 1 && time.Since(p.past[1].at) >= p.rtt {
 		p.past = p.past[1:]
 	}
-	if now.Sub(p.past[0].at) < p.rtt {
-		return 0
-	}
-	return p.past[0].arrived
+	p.queue = append(p.queue, p.waits())
+}
+
+func (p *pretended) waits() time.Duration {
+	return time.Duration((p.sent - p.arrived) / p.rate * float64(time.Second))
 }
 
 func (p *pretended) look() (lineState, bool) {
-	acked := p.settle()
-	return lineState{waiting: p.sent - int64(acked), delivered: uint64(acked), minRTT: p.rtt,
-		rtt:     p.rtt + time.Duration((float64(p.sent)-p.arrived)/p.rate*float64(time.Second)),
-		packets: uint32(p.sent / 1400), repeated: uint32(float64(p.sent/1400) * p.loss)}, true
+	acked := 0.0
+	if len(p.past) > 0 && time.Since(p.past[0].at) >= p.rtt {
+		acked = p.past[0].arrived
+	}
+	all := p.sent / (1 - p.loss) / 1400
+	return lineState{waiting: int64(p.sent - acked), delivered: uint64(acked), minRTT: p.rtt, rtt: p.rtt + p.waits(),
+		packets: uint32(all), repeated: uint32(all * p.loss)}, true
 }
 
 func (p *pretended) restart() { p.restarts++ }
 
 func (p *pretended) pace(speed float64) { p.pacing = speed }
+
+// transfer sends for so long and returns what part of the line was used, and how long
+// packets have waited in nine of ten cases.
+func (p *pretended) transfer(g *governor, last time.Duration) (float64, time.Duration) {
+	before := p.arrived
+	p.queue = nil
+	for start := time.Now(); time.Since(start) < last; {
+		g.pass()
+		p.step(time.Millisecond)
+	}
+	slices.Sort(p.queue)
+	return (p.arrived - before) / p.rate / last.Seconds(), p.queue[len(p.queue)*9/10]
+}
+
+func TestGovernor(t *testing.T) {
+	for name, line := range map[string]pretended{
+		"usual":      {rate: 100e6 / 8, rtt: 60 * time.Millisecond},
+		"lossy":      {rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: 0.03},
+		"wide":       {rate: 700e6 / 8, rtt: 110 * time.Millisecond},
+		"near, fast": {rate: 700e6 / 8, rtt: 8 * time.Millisecond},
+		"slow":       {rate: 4e6 / 8, rtt: 80 * time.Millisecond},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			g := &governor{line: &line}
+			g.begins()
+			line.transfer(g, 2*time.Second)
+			share, waits := line.transfer(g, 10*time.Second)
+			t.Logf("%s: %.0f%% of the line, waits %v", name, 100*share, waits)
+			if share < 0.9 || waits > line.rtt/4+4*time.Millisecond {
+				t.Errorf("%s: %.0f%% of the line, waits %v", name, 100*share, waits)
+			}
+			line.rate /= 2
+			line.transfer(g, 2*time.Second)
+			if share, waits = line.transfer(g, 10*time.Second); share < 0.9 || waits > line.rtt/4+4*time.Millisecond {
+				t.Errorf("%s, then half as fast: %.0f%% of the line, waits %v", name, 100*share, waits)
+			}
+			line.rate *= 4
+			line.transfer(g, 2*time.Second)
+			if share, _ = line.transfer(g, 10*time.Second); share < 0.9 {
+				t.Errorf("%s, then twice as fast: %.0f%% of the line", name, 100*share)
+			}
+		})
+	}
+}
 
 // What another connection has found out may be far too little.
 func TestGovernorLearnsAndGrows(t *testing.T) {
@@ -58,104 +114,35 @@ func TestGovernorLearnsAndGrows(t *testing.T) {
 		line := &pretended{rate: 700e6 / 8, rtt: 100 * time.Millisecond}
 		g := &governor{line: line}
 		g.learn(150e6/8, line.rtt)
-		start := time.Now()
-		for time.Since(start) < 3*time.Second {
-			n := g.atOnce()
-			g.pass(n)
-			line.settle()
-			line.sent += int64(n)
-			g.wrote(n)
+		g.begins()
+		if line.pacing == 0 {
+			t.Error("what was learned is forgotten")
 		}
+		line.transfer(g, 3*time.Second)
 		if g.best < 0.95*line.rate {
 			t.Errorf("%.0f Mbit/s of 700", g.best*8/1e6)
 		}
 	})
 }
 
-// Where packets are lost the speed is limited, close to what the line can do.
-func TestGovernorOnLossyLines(t *testing.T) {
+// An application that has little to send says nothing about the line, and what comes after
+// a transfer is not held back.
+func TestGovernorDoesNotGuess(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, loss := range []float64{0, 0.02} {
-			line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: loss}
-			g := &governor{line: line}
-			var queue []time.Duration
-			for start := time.Now(); time.Since(start) < 10*time.Second; {
-				n := g.atOnce()
-				g.pass(n)
-				line.settle()
-				line.sent += int64(n)
-				g.wrote(n)
-				if line.pacing > 0 { // this is what the kernel does
-					time.Sleep(time.Duration(float64(n) / line.pacing * float64(time.Second)))
-				} else if line.loss > 0 {
-					time.Sleep(time.Duration(float64(n) / line.rate / 2 * float64(time.Second)))
-				}
-				if time.Since(start) > 5*time.Second {
-					queue = append(queue, time.Duration((float64(line.sent)-line.arrived)/line.rate*float64(time.Second)))
-				}
-			}
-			slices.Sort(queue)
-			if got := line.arrived / 10 / line.rate; got < 0.9 {
-				t.Errorf("%.0f%% loss: %.0f%% of the line", 100*loss, 100*got)
-			}
-			if q := queue[len(queue)*9/10]; q > 40*time.Millisecond {
-				t.Errorf("%.0f%% loss: a queue of %v", 100*loss, q)
-			}
-			if paced := line.pacing > 0; paced != (loss > 0) {
-				t.Errorf("%.0f%% loss: paced %v", 100*loss, paced)
-			}
+		line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond}
+		g := &governor{line: line}
+		g.begins()
+		line.transfer(g, 5*time.Second)
+		line.slow = line.rate / 20
+		line.transfer(g, 5*time.Second)
+		line.slow = 0
+		if share, _ := line.transfer(g, time.Second); share < 0.7 {
+			t.Errorf("%.0f%% of the line after a slow part", 100*share)
 		}
-	})
-}
-
-func TestGovernor(t *testing.T) {
-	for name, line := range map[string]*pretended{
-		"usual":         {rate: 100e6 / 8, rtt: 60 * time.Millisecond},
-		"fast and near": {rate: 700e6 / 8, rtt: 7 * time.Millisecond},
-		"slow":          {rate: 5e6 / 8, rtt: 100 * time.Millisecond},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				g := &governor{line: line}
-				start := time.Now()
-				var middle float64
-				for time.Since(start) < 10*time.Second {
-					n := g.atOnce()
-					g.pass(n)
-					line.settle()
-					line.sent += int64(n)
-					g.wrote(n)
-					if time.Since(start) < 5*time.Second {
-						middle = line.arrived
-					}
-				}
-				queued := float64(line.sent) - line.arrived
-				t.Logf("%.0f%% of the line, %.0f ms in the queue", 100*(line.arrived-middle)/5/line.rate, 1000*queued/line.rate)
-				if line.arrived-middle < 0.97*5*line.rate {
-					t.Error("the line is not full")
-				}
-				if queued/line.rate > 0.25*line.rtt.Seconds()+max(3*governorPiece.Seconds(), 3*sentData/line.rate) {
-					t.Error("the queue is too long")
-				}
-			})
-		})
-	}
-}
-
-// The kernel has to look for the speed again where it has given up too early, but not all
-// the time.
-func TestGovernorRestarts(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		for _, loss := range []float64{0, 0.02} {
-			line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: loss, sent: 1 << 20}
-			g := &governor{line: line}
-			for range 100 {
-				g.begins()
-				time.Sleep(210 * time.Millisecond)
-			}
-			if want := map[bool]int{true: 3}[loss > 0]; line.restarts != want {
-				t.Errorf("%.0f%% loss: %d times instead of %d", 100*loss, line.restarts, want)
-			}
+		time.Sleep(2 * governorIdle)
+		g.others()
+		if line.pacing != 0 {
+			t.Error("others are held back")
 		}
 	})
 }

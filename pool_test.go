@@ -643,3 +643,28 @@ func TestBigTransfersMove(t *testing.T) {
 		}
 	})
 }
+
+// A call that begins just when the others leave a big transfer must not stay with it.
+func TestLateStreamsLeaveToo(t *testing.T) {
+	w := newWorld(t, nil)
+	w.download(t, endless(t))
+	w.settles(t, "", "*B")
+	w.pool.mu.Lock()
+	var other *carrier
+	for _, c := range w.pool.carriers {
+		if !c.bulk {
+			other = c
+		}
+	}
+	other.suspect() // nobody gets it for a moment
+	w.pool.mu.Unlock()
+	time.AfterFunc(30*time.Millisecond, func() {
+		w.pool.mu.Lock()
+		defer w.pool.mu.Unlock()
+		other.settled()
+	})
+	for range 5 {
+		w.talk(t, echoUDP(t, 'a'))
+	}
+	w.wait(t, "the calls to leave", func() bool { return slices.Contains(w.pool.kinds(), "*B") })
+}

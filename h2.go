@@ -129,7 +129,6 @@ type h2Stream struct {
 	err     error
 
 	granted int // of begin, not used yet
-	paced   int // what the governor has promised to it
 
 	bulk     bool // lets others go first
 	run      int  // bytes sent without a pause
@@ -358,7 +357,7 @@ func (s *h2Stream) begin(least, want int) (int, error) {
 		n := h.pace.atOnce()
 		want = max(least, min(want, n+n/sentData*frameHeader))
 	} else if h.pace != nil {
-		h.pace.frees()
+		h.pace.others()
 	}
 	h.mu.Lock()
 	for {
@@ -375,22 +374,14 @@ func (s *h2Stream) begin(least, want int) (int, error) {
 			h.send -= n
 			h.mu.Unlock()
 			s.granted = int(n)
-			if paced { // last, because it holds up the others
-				h.pace.pass(int(n))
-				s.paced = int(n)
+			if paced {
+				h.pace.pass()
 			}
 			h.gate.lock(!s.bulk)
 			h.batch.cork()
 			return int(n), nil
 		}
 		s.room.Wait()
-	}
-}
-
-func (s *h2Stream) wrote() {
-	if s.paced > 0 {
-		s.h.pace.wrote(s.paced)
-		s.paced = 0
 	}
 }
 
@@ -408,7 +399,6 @@ func (s *h2Stream) end(err error) error {
 		err = e
 	}
 	h.gate.unlock()
-	s.wrote()
 	if s.granted > 0 {
 		h.mu.Lock()
 		s.send += int64(s.granted)
