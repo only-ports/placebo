@@ -1,0 +1,21 @@
+# QUIC for this library
+
+A copy of [uquic](https://github.com/refraction-networking/uquic) at commit `767bb34c5ce5` (2026-11-18), which is
+[quic-go](https://github.com/quic-go/quic-go) with the handshake of browsers. It is here and not among the dependencies because
+Go has no way to replace the congestion control of either of them from outside. Both are under the MIT license, see
+[LICENSE](LICENSE).
+
+What is different here:
+
+- **BBR** instead of Reno (`internal/congestion/bbr_sender.go`). Reno takes a lost packet for a full queue, so on a line that
+  loses 1% of packets it sends a few percent of what the line can carry. `bbr_sender_test.go` runs it over made-up lines.
+- The sender can be told how fast the line is if another connection has found out (`Conn.SetLineSpeed`), and it knows when the
+  application has nothing to send (`AppLimited`).
+- A client acknowledges as rarely as Chrome does: every second packet at first, every tenth after a hundred
+  (`received_packet_tracker.go`).
+- `Conn.Ping` asks the other side for a sign of life.
+- Nothing is written to the terminal, and sessions are not resumed.
+- `clienthellod` is replaced by `u_parse_frames.go`, which is all that was needed of it.
+- Tests, mocks, examples and tools of the original are left out.
+
+To update it, take a newer uquic, repeat these changes and run the tests of the whole repository.
