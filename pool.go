@@ -18,7 +18,15 @@ import (
 )
 
 // run measures what one direction of a stream moves without a pause.
-type run struct{ bytes, begun, last atomic.Int64 }
+type run struct {
+	bytes, begun, last atomic.Int64
+
+	// The last piece of it, and the best speed of one in bytes per second.
+	pieceAt, pieceFrom, best atomic.Int64
+}
+
+// runPiece is long enough for what a lost packet has held up not to look like a fast line.
+const runPiece = 200 * time.Millisecond
 
 // add returns how many bytes it is by now.
 func (r *run) add(n int, pause time.Duration) int64 {
@@ -26,14 +34,22 @@ func (r *run) add(n int, pause time.Duration) int64 {
 	if now-r.last.Swap(now) > int64(pause) {
 		r.bytes.Store(0)
 		r.begun.Store(now)
+		r.pieceAt.Store(now)
+		r.pieceFrom.Store(0)
+		r.best.Store(0)
 	}
-	return r.bytes.Add(int64(n))
+	bytes := r.bytes.Add(int64(n))
+	if at := r.pieceAt.Load(); now-at > int64(runPiece) && r.pieceAt.CompareAndSwap(at, now) {
+		speed := float64(bytes-r.pieceFrom.Swap(bytes)) / time.Duration(now-at).Seconds()
+		r.best.Store(max(r.best.Load(), int64(speed)))
+	}
+	return bytes
 }
 
 func (r *run) lasts() time.Duration { return time.Duration(r.last.Load() - r.begun.Load()) }
 
-// speed is in bytes per second.
-func (r *run) speed() float64 { return float64(r.bytes.Load()) / max(r.lasts().Seconds(), 1e-3) }
+// speed is in bytes per second, 0 if it is too short to tell.
+func (r *run) speed() float64 { return float64(r.best.Load()) }
 
 // meter belongs to a stream.
 type meter struct {
@@ -803,11 +819,14 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if m.big {
-		return nil
-	}
 	if speed := max(from.down.speed(), from.up.speed()); speed*from.rtt.Seconds() > wideLine {
 		p.wide = true
+	}
+	if m.big {
+		if c := p.spread(from, m); c != nil {
+			return c
+		}
+		return from
 	}
 	take := func(c *carrier) *carrier {
 		c.streams[m], m.big, m.at = true, true, c
@@ -864,6 +883,38 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 		<-opening
 		p.mu.Lock()
 	}
+}
+
+// spread finds another connection for a big transfer that has company in its own, if the
+// line turns out to be too wide for one; p.mu is held. It returns nil if there is none, or
+// the transfer has moved already.
+func (p *pool) spread(from *carrier, m *meter) *carrier {
+	if !p.wide || from.quic() || m.at != from || m.stream == nil || m.stream.mayMove() {
+		return nil
+	}
+	var other *carrier
+	tcp := 0
+	for _, c := range p.carriers {
+		if c.quic() || c.doubt != nil || !c.way.canOpen() {
+			continue
+		}
+		if tcp++; c != from && (other == nil || c.big < other.big) {
+			other = c
+		}
+	}
+	switch {
+	case other == nil:
+		if tcp < p.cfg.Connections {
+			p.extra(true)
+		}
+		return nil
+	case from.big < other.big+2:
+		return nil
+	}
+	from.big--
+	other.big++
+	other.streams[m], m.at = true, other
+	return other
 }
 
 // mostEvacuated is how many streams leave a connection at once: a page has not many more.

@@ -343,6 +343,9 @@ func (s *stream) move() {
 	}
 }
 
+// settles is when a big transfer that has stayed asks for a better place again.
+const settles = 500 * time.Millisecond
+
 // goOn finds a better place for a stream that has turned out to be a big transfer. A lost
 // packet or a full queue there does not stop the others.
 func (s *stream) goOn() {
@@ -350,6 +353,7 @@ func (s *stream) goOn() {
 	case nil:
 		time.AfterFunc(s.client.pool.t.Spacing, func() { s.moving.Store(false) }) // maybe later
 	case s.carrier:
+		time.AfterFunc(settles, func() { s.moving.Store(false) }) // the line may turn out to be wide
 	default:
 		s.goTo(c)
 	}

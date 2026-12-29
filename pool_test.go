@@ -582,6 +582,18 @@ func TestBigTransfersMove(t *testing.T) {
 		w.download(t, endless(t))
 		w.settles(t, "*B", "B")
 	})
+	t.Run("and those that are there already", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.pool.wide = false
+		for range 3 {
+			w.download(t, endless(t))
+		}
+		w.settles(t, "", "*BBB")
+		w.pool.mu.Lock()
+		w.pool.wide = true // it turns out only now
+		w.pool.mu.Unlock()
+		w.settles(t, "*BB", "B") // the others have moved to the first one, that works once
+	})
 	t.Run("not when only one connection is allowed", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, c *ClientConfig, _ *ClientTuning) { c.Connections = 1 })
 		w.download(t, endless(t))

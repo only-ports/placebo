@@ -12,8 +12,10 @@ is one stream of HTTP/2 or HTTP/3: a `POST` request whose body carries data to t
 back. The request holds a signed cookie. Whoever has no key, or sends anything unexpected, gets the website.
 
 A lost packet or a full queue holds up everything in the same TCP connection. So a client keeps two connections: one for
-everything, by HTTP/3 where the network lets it through, and one for big transfers. A stream that turns out to be a big
-transfer [moves](#going-on-in-another-connection) from the first to the second without the application noticing.
+everything, by HTTP/3 where the network lets it through, and one by HTTP/2 for big transfers, which costs far less work. A
+stream that turns out to be a big transfer [moves](#going-on-in-another-connection) to the second without the application
+noticing. Where HTTP/3 does not get through, the big transfer stays in the connection that it has got up to speed, and the
+others move away from it.
 
 Numbers are big-endian. "Base64" means the URL-safe alphabet without padding.
 
@@ -62,7 +64,7 @@ know if the number is below 128, and answers with code `3` if it is 128 or above
 | Option | Value |
 |---|---|
 | `1` | for a check: how many bytes to send back, 4 bytes, at most 1048576 |
-| `2` | for TCP and for going on: the name of the stream, 16 bytes |
+| `2` | for TCP, UDP and going on: the name of the stream, 16 bytes |
 
 In a request for TCP or UDP the port is not zero and the host is an IP address without a zone or a name made of letters,
 digits, `.`, `-` and `_`. Anything else is malformed.
@@ -160,7 +162,7 @@ In HTTP/3 datagrams before the answer go in frames, because the server may not k
 
 ### Going on in another connection
 
-A client that wants to be able to move a TCP stream gives it a name in option `2`: 16 random bytes, not all of them zero. The
+A client that wants to be able to move a stream gives it a name in option `2`: 16 random bytes, not all of them zero. The
 name is good for the key that has opened the stream, and only while the stream is open.
 
 To move the stream, the client sends a request of kind `4` with the same name through another connection of the same key. The
@@ -172,9 +174,14 @@ ends that direction and goes on with frames in the new stream. The other side re
 the new one, whichever comes first. The two directions do not wait for each other. An end of the old stream *without* such a
 frame means what it always does. What ends the new stream ends all of it.
 
-When to move is up to the client. A good moment is when a direction has carried 256 KB without a pause, or 4 MB in HTTP/3, which
-is quicker at the start. A server refuses with code `3` to take a stream from HTTP/3 to HTTP/2 when that would make it slower:
-if its kernel has no BBR, or if many packets are lost.
+A side may use both streams for a while: the old one goes on with the next part of the data and ends with the frame, and what
+comes after that part already goes through the new one. A new TCP connection needs some round trips to get up to speed, and
+this way nobody waits for it. Four round trips of data are a good size for that part.
+
+When to move is up to the client. In HTTP/2 a good moment is when a direction has carried 1 MB without a pause. In HTTP/3 it
+is when all streams together have carried 4 MB and that has taken 20 round trips, because something short is over sooner
+where it is. A server refuses with code `3` to take a stream from HTTP/3 to HTTP/2 when that would make it slower: if its
+kernel has no BBR, or if more than one of 200 packets is lost on a line of less than 150 Mbit/s.
 
 ### Padding
 

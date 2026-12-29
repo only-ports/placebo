@@ -92,9 +92,11 @@ func (f *frameWriter) followLocked() error {
 	case next := <-f.move:
 		old := f.to
 		var t *tail
-		if f.total >= overlapFrom && f.overlap > 0 {
-			t = newTail(old, f.after)
-			f.left = f.overlap
+		if f.total >= overlapFrom {
+			f.left = reserveOverlap(f.overlap)
+		}
+		if f.left > 0 {
+			t = newTail(old, f.left, f.after)
 		} else {
 			if err := f.whole(kindControl, []byte{controlMoved}); err != nil {
 				return err
