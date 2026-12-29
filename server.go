@@ -348,15 +348,15 @@ func (s *Server) serve(ctx context.Context, p pipe, access Access, binding []byt
 		return
 	}
 	defer remote.Close()
+	if name := (streamName{sealed.id, req.stream}); req.stream != (streamID{}) && s.call(name, f) {
+		defer s.uncall(name)
+	}
 	if req.kind == kindUDP {
 		if answer(nil) {
 			relayDatagrams(datagramsOf(f, p), remote, s.cfg.Tuning.FlowIdle, func() { f.Close() })
 			_ = f.CloseWrite()
 		}
 		return
-	}
-	if name := (streamName{sealed.id, req.stream}); req.stream != (streamID{}) && s.call(name, f) {
-		defer s.uncall(name)
 	}
 	if answer(nil) {
 		carry(f, remote)
@@ -402,9 +402,6 @@ func (s *Server) goOn(p pipe, access Access, req request, answer func(error) boo
 	if !f.promise() {
 		answer(&Error{Reason: ReasonFailed})
 		return
-	}
-	if st, ok := p.(interface{ later() }); ok {
-		st.later()
 	}
 	together(f.first(), p)
 	if answer(nil) && f.goOn(p) {

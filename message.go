@@ -216,7 +216,7 @@ func (s sealedRequest) open() (request, error) {
 			if r.size = binary.BigEndian.Uint32(value); r.size > maxCheck {
 				return r, because(ReasonMalformed, errMalformed)
 			}
-		case number == optionStream && (r.kind == kindGoOn || r.kind == kindTCP):
+		case number == optionStream && r.kind != kindCheck:
 			if size != len(r.stream) {
 				return r, because(ReasonMalformed, errMalformed)
 			}

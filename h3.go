@@ -443,8 +443,6 @@ type h3Asked struct {
 	stream *http3.RequestStream
 }
 
-func (p *h3Asked) later() {}
-
 func (p *h3Asked) wait(ctx context.Context) ([]hpack.HeaderField, error) {
 	stop := context.AfterFunc(ctx, func() { _ = p.stream.SetReadDeadline(time.Now()) })
 	r, err := p.stream.ReadResponse()

@@ -466,7 +466,7 @@ func endless(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// download reads until it is stopped and returns once it has moved to a connection of its own.
+// download reads until it is stopped and returns once it has a connection to itself.
 func (w *world) download(t *testing.T, target string) *stream {
 	t.Helper()
 	s, err := w.dial(t.Context(), target)
@@ -475,10 +475,10 @@ func (w *world) download(t *testing.T, target string) *stream {
 	}
 	t.Cleanup(func() { s.Close() })
 	go func() { _, _ = s.in.WriteTo(io.Discard) }()
-	w.wait(t, "the transfer to move", func() bool {
-		s.flow.mu.Lock()
-		defer s.flow.mu.Unlock()
-		return len(s.pipes) > 1 || w.cl.Connections < 2 || w.paths[0].shut.Load()
+	w.wait(t, "the transfer to be noticed", func() bool {
+		w.pool.mu.Lock()
+		defer w.pool.mu.Unlock()
+		return s.meter.big || w.cl.Connections < 2 || w.paths[0].shut.Load()
 	})
 	return s
 }
@@ -518,9 +518,12 @@ func (p *pool) kinds() []string {
 	for _, c := range p.carriers {
 		kind := ""
 		for m := range c.streams {
-			if m.udp {
+			switch {
+			case m.udp:
 				kind += "u"
-			} else {
+			case m.big:
+				kind += "B"
+			default:
 				kind += "t"
 			}
 		}
@@ -533,16 +536,50 @@ func (p *pool) kinds() []string {
 	return out
 }
 
+// settles waits until the connections carry what they should.
+func (w *world) settles(t *testing.T, want ...string) {
+	t.Helper()
+	for start := time.Now(); !slices.Equal(w.pool.kinds(), want); time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > 3*time.Second {
+			t.Fatalf("%q instead of %q", w.pool.kinds(), want)
+		}
+	}
+}
+
 func TestBigTransfersMove(t *testing.T) {
-	t.Run("away from a call", func(t *testing.T) {
+	t.Run("others leave", func(t *testing.T) {
 		w := newWorld(t, nil)
 		w.talk(t, echoUDP(t, 'a'))
-		w.download(t, endless(t))
-		w.download(t, endless(t))
-		w.talk(t, echoUDP(t, 'a'))
-		if got := w.pool.kinds(); !slices.Equal(got, []string{"*tt", "ttuu"}) {
-			t.Errorf("%q", got)
+		if s, err := w.dial(t.Context(), silentServer(t)); err != nil {
+			t.Fatal(err)
+		} else {
+			t.Cleanup(func() { s.Close() })
 		}
+		w.settles(t, "tu")
+		w.download(t, endless(t))
+		w.settles(t, "*B", "tu")
+		w.talk(t, echoUDP(t, 'a'))
+		w.settles(t, "*B", "tuu")
+	})
+	t.Run("a second one goes to the first", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.download(t, endless(t))
+		w.settles(t, "", "*B")
+		w.pool.mu.Lock()
+		w.pool.wide = false // which is hard to tell without a line
+		w.pool.mu.Unlock()
+		w.talk(t, echoUDP(t, 'a'))
+		w.settles(t, "*B", "u")
+	})
+	t.Run("a wide line takes two", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.download(t, endless(t))
+		w.settles(t, "", "*B")
+		w.pool.mu.Lock()
+		w.pool.wide = true
+		w.pool.mu.Unlock()
+		w.download(t, endless(t))
+		w.settles(t, "*B", "B")
 	})
 	t.Run("not when only one connection is allowed", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, c *ClientConfig, _ *ClientTuning) { c.Connections = 1 })
@@ -554,6 +591,7 @@ func TestBigTransfersMove(t *testing.T) {
 	})
 	t.Run("without losing a byte", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Heavy = 100 << 10 })
+		w.pool.wide = true
 		echo := echoServer(t)
 		var all sync.WaitGroup
 		for i := range 20 {

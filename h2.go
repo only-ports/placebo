@@ -50,9 +50,9 @@ const (
 	h2SetWindow  = 4
 	h2SetList    = 6
 
-	h2NoError  = 0
-	h2Protocol = 1
-	h2Cancel   = 8
+	h2NoError = 0
+	h2Refused = 7
+	h2Cancel  = 8
 
 	// updateAfter is when a browser reports what it has read even if it is little.
 	updateAfter = 5 * time.Second
@@ -73,6 +73,7 @@ type h2Conn struct {
 	client  bool
 	windows h2Windows
 	accept  func(*h2Stream, []hpack.HeaderField) // of a server
+	most    int                                  // streams that the client may have open, 0 means any number
 	pace    *governor                            // may be nil
 
 	gate gate // for writing and for the encoder
@@ -131,7 +132,6 @@ type h2Stream struct {
 	paced   int // what the governor has promised to it
 
 	bulk     bool // lets others go first
-	moved    bool // from another connection, because it is a big transfer
 	run      int  // bytes sent without a pause
 	lastSent time.Time
 }
@@ -321,9 +321,6 @@ func (h *h2Conn) ping(ctx context.Context) error {
 	}
 }
 
-// later lets the other streams of the connection go first.
-func (s *h2Stream) later() { s.bulk, s.moved = true, true }
-
 const (
 	bulkFrom  = 256 << 10 // bytes without a pause
 	bulkPause = 2 * time.Second
@@ -337,7 +334,7 @@ func (s *h2Stream) weigh(n int) {
 	}
 	s.lastSent = now
 	s.run += n
-	s.bulk = s.moved || s.run > bulkFrom
+	s.bulk = s.run > bulkFrom
 }
 
 // begin reserves the right to send frames with least to want bytes in them and waits
@@ -871,8 +868,9 @@ func (h *h2Conn) gotHeaders(id uint32, flags byte, block []byte) error {
 		return h2Error("the numbers of streams go wrong")
 	}
 	h.next = id + 1
-	if h.going {
+	if h.going || h.most > 0 && len(h.streams) >= h.most {
 		h.mu.Unlock()
+		go func() { _ = h.control(h2Reset, 0, id, binary.BigEndian.AppendUint32(nil, h2Refused)) }()
 		return nil
 	}
 	s = h.stream(id)

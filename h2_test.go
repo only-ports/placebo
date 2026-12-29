@@ -61,11 +61,14 @@ func FuzzH2(f *testing.F) {
 	})
 }
 
+const mostStreams = 50
+
 // pairH2 is a client and a server that talk through a pipe.
 func pairH2(t *testing.T, serve func(*h2Stream)) *h2Conn {
 	t.Helper()
 	a, b := tcpPair(t)
 	server := newH2Conn(b, &batchConn{Conn: b}, false, serverWindows)
+	server.most = mostStreams
 	server.accept = func(s *h2Stream, _ []hpack.HeaderField) { go serve(s) }
 	client := newH2Conn(a, &batchConn{Conn: a}, true, clientWindows)
 	if err := client.write(client.hello()); err != nil {
@@ -156,5 +159,37 @@ func TestH2StalledStreams(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("the stream that is read does not go on")
+	}
+}
+
+func TestH2TooManyStreams(t *testing.T) {
+	client := pairH2(t, func(s *h2Stream) {
+		_ = s.respond([]hpack.HeaderField{{Name: ":status", Value: "200"}}, false)
+	})
+	open := func() (*h2Stream, error) {
+		s, err := client.open([]hpack.HeaderField{{Name: ":method", Value: "POST"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err = s.wait(ctx)
+		return s, err
+	}
+	var last *h2Stream
+	for range mostStreams {
+		s, err := open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = s
+	}
+	if _, err := open(); err == nil {
+		t.Error("one more than allowed")
+	}
+	last.cancel()
+	time.Sleep(100 * time.Millisecond)
+	if _, err := open(); err != nil {
+		t.Error("there is room again:", err)
 	}
 }

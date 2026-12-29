@@ -254,6 +254,7 @@ func (s *Server) serveOurs(f *front) {
 		}
 	}
 	h.send += f.window
+	h.most = s.cfg.Tuning.Streams
 	h.accept = func(st *h2Stream, fields []hpack.HeaderField) { go s.request(v, st, fields) }
 	stop := h.closeWhenIdle(s.cfg.Tuning.Idle)
 	defer stop()

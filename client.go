@@ -67,7 +67,7 @@ func DefaultClientTuning() ClientTuning {
 		Penalty:  5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
 		KeepQUIC: 15 * time.Second,
 		Idle:     90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
-		Pause: 2 * time.Second, Heavy: 256 << 10, HeavyQUIC: 4 << 20, Doubt: time.Second,
+		Pause: 2 * time.Second, Heavy: 1 << 20, HeavyQUIC: 4 << 20, Doubt: time.Second,
 		Again: 200 * time.Millisecond,
 	}
 }
@@ -261,43 +261,44 @@ type stream struct {
 	moving  atomic.Bool
 
 	mu    sync.Mutex
-	other *carrier // that it goes on in, or that it is a big transfer of
+	other *carrier // that it goes on in
 	ended bool
 }
 
 func (s *stream) Close() error {
 	err := s.flow.Close()
 	s.ending.Do(func() {
-		s.client.pool.release(s.carrier, s.meter)
 		s.mu.Lock()
 		s.ended = true
+		other := s.other
 		s.mu.Unlock()
-		s.dropOther()
+		s.client.pool.release(s.carrier, s.meter)
+		if other != nil {
+			s.client.pool.release(other, s.meter)
+		}
 	})
 	return err
 }
 
-// takeOther remembers a connection that this stream counts for as a big transfer. It
-// returns false if the stream is over.
-func (s *stream) takeOther(c *carrier) bool {
+// goTo asks the server to go on in another connection, where the stream has a place
+// already. If that does not work out, it gives the place back.
+func (s *stream) goTo(c *carrier) {
 	s.mu.Lock()
 	s.other = c
 	ended := s.ended
 	s.mu.Unlock()
-	if ended {
-		s.dropOther()
+	if ended || !s.ask(c) {
+		s.client.pool.release(c, s.meter)
 	}
-	return !ended
 }
 
-func (s *stream) dropOther() {
-	s.mu.Lock()
-	c := s.other
-	s.other = nil
-	s.mu.Unlock()
-	if c != nil {
-		s.client.pool.releaseBulk(c, s.meter)
+// leave makes room for a big transfer.
+func (s *stream) leave(to *carrier) {
+	if !s.moving.CompareAndSwap(false, true) {
+		s.client.pool.release(to, s.meter)
+		return
 	}
+	s.goTo(to)
 }
 
 // received is called for everything that comes. Whether it is better to move is known to
@@ -318,16 +319,19 @@ func (s *stream) sent(n int) {
 }
 
 // isBig counts and tells if the stream is a big transfer that does not belong here. HTTP/3
-// is quicker at the start but costs more work, so a few megabytes are fine there, of all
-// streams together.
+// is quicker at the start but costs more work, so a few megabytes of all streams together
+// are fine there, and more on a line so slow that the work does not matter.
 func (s *stream) isBig(own, all *run, n int) bool {
 	t := s.client.pool.t
 	big := own.add(n, t.Pause) >= t.Heavy
-	if together := all.add(n, t.Pause); s.carrier.quic() && together < t.HeavyQUIC {
+	together := all.add(n, t.Pause)
+	if s.carrier.quic() && (together < t.HeavyQUIC || together < slowTimes*t.HeavyQUIC && all.speed() < slowLine) {
 		return false
 	}
-	return big && s.id != (streamID{})
+	return big && s.id != (streamID{}) && !s.meter.udp
 }
+
+const slowTimes = 4
 
 func (s *stream) move() {
 	if s.moving.CompareAndSwap(false, true) {
@@ -335,19 +339,15 @@ func (s *stream) move() {
 	}
 }
 
-// goOn moves a stream that has turned out to be a big transfer to the connection for
-// such. A lost packet or a full queue there does not stop the others.
+// goOn finds a better place for a stream that has turned out to be a big transfer. A lost
+// packet or a full queue there does not stop the others.
 func (s *stream) goOn() {
-	c := s.client.pool.takeBulk(s.carrier, s.meter)
-	if c == nil {
+	switch c := s.client.pool.place(s.carrier, s.meter); c {
+	case nil:
 		time.AfterFunc(s.client.pool.t.Spacing, func() { s.moving.Store(false) }) // maybe later
-		return
-	}
-	if !s.takeOther(c) || c == s.carrier {
-		return
-	}
-	if !s.ask(c) {
-		s.dropOther()
+	case s.carrier:
+	default:
+		s.goTo(c)
 	}
 }
 
@@ -362,7 +362,6 @@ func (s *stream) ask(c *carrier) bool {
 		s.refuse() // the server has not heard of it
 		return false
 	}
-	p.later()
 	ctx, cancel := context.WithTimeout(context.Background(), s.client.pool.t.Silence+s.client.pool.t.Ping)
 	defer cancel()
 	fields, err := p.wait(ctx)
@@ -385,7 +384,7 @@ func (s *stream) ask(c *carrier) bool {
 }
 
 func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request, app opening) (*stream, error) {
-	if r.kind == kindTCP {
+	if r.kind == kindTCP || r.kind == kindUDP && !conn.quic() { // datagrams do not hold up each other there
 		_, _ = rand.Read(r.stream[:])
 	}
 	cookie, signature := r.seal(c.cfg.Key, conn.binding)
@@ -411,5 +410,6 @@ func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request
 	if <-early {
 		app.wasSent()
 	}
+	c.pool.enter(s)
 	return s, nil
 }

@@ -17,21 +17,31 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// run measures what one direction of a stream moves without a pause, in bytes.
-type run struct{ bytes, last atomic.Int64 }
+// run measures what one direction of a stream moves without a pause.
+type run struct{ bytes, begun, last atomic.Int64 }
 
+// add returns how many bytes it is by now.
 func (r *run) add(n int, pause time.Duration) int64 {
 	now := time.Now().UnixNano()
 	if now-r.last.Swap(now) > int64(pause) {
 		r.bytes.Store(0)
+		r.begun.Store(now)
 	}
 	return r.bytes.Add(int64(n))
+}
+
+// speed is in bytes per second.
+func (r *run) speed() float64 {
+	return float64(r.bytes.Load()) / max(time.Duration(r.last.Load()-r.begun.Load()).Seconds(), 1e-3)
 }
 
 // meter belongs to a stream.
 type meter struct {
 	udp      bool
 	down, up run
+	stream   *stream // once it is open; guarded by pool.mu
+	big      bool    // counted as a big transfer, in the connection at; guarded by pool.mu
+	at       *carrier
 }
 
 // way is a connection that takes requests.
@@ -47,7 +57,6 @@ type way interface {
 type asked interface {
 	pipe
 	wait(context.Context) ([]hpack.HeaderField, error) // for the headers of the answer
-	later()                                            // it is a big transfer, others go first
 }
 
 // watch remembers since when the other side owes us an answer.
@@ -96,13 +105,14 @@ type carrier struct {
 	hangUp  func() error
 	way     way
 	binding []byte // ties signatures to this connection
-	bulk    bool   // for big transfers, the rest goes through the other one
+	rtt     time.Duration
 
 	down, up run // of all its streams together
 
 	// Guarded by pool.mu.
 	streams map[*meter]bool // open now
-	big     int             // of them are big transfers that have moved here
+	big     int             // of them are big transfers
+	bulk    bool            // for those, the rest goes through another one if there is one
 	freeAt  time.Time       // when the last stream ended
 	seen    time.Time       // the last look, by the wall clock
 	doubt   chan struct{}   // not nil: gets no streams until it answers a ping; closed when it is clear
@@ -123,15 +133,16 @@ type pool struct {
 	carriers []*carrier
 	avoid    map[string]time.Time // frozen address -> until
 	browsers []browser            // the first one is in use
-	lastDial time.Time
-	opening  chan struct{} // an extra connection is being opened, closed at the end
-	extras   failures      // of extra connections
-	round    *round        // the first connection is being opened
+	opening  chan struct{}        // an extra connection is being opened, closed at the end
+	extras   failures             // of extra connections
+	round    *round               // the first connection is being opened
 	rounds   failures
 
 	doneIn, doneOut atomic.Int64 // traffic of closed connections
 	lastOpen        atomic.Int64 // nanoseconds the last connection took to open
 	quicRTT         atomic.Int64 // nanoseconds, of the last connection by HTTP/3
+
+	wide bool // one TCP connection is not enough for the line; guarded by mu
 }
 
 // round is one try to open the first connection, for everybody who needs it: a
@@ -214,6 +225,7 @@ func (p *pool) reset() {
 	p.extras, p.rounds = failures{}, failures{}
 	p.browsers = p.cfg.browsers()
 	p.quicRTT.Store(0)
+	p.wide = false
 }
 
 // close is a reset after which nothing opens any more.
@@ -334,13 +346,16 @@ func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, erro
 		}
 		return nil, err
 	}
-	c.addr, c.browser, c.watch, c.local, c.bulk = addr, browser.Family, w.watch, raw.LocalAddr(), bulk
+	c.addr, c.browser, c.watch, c.local, c.bulk = addr, browser.Family, w.watch, raw.LocalAddr(), bulk // nobody else has it yet
 	return p.opened(c, start), nil
 }
 
 // opened makes a new connection ready for streams.
 func (p *pool) opened(c *carrier, start time.Time) *carrier {
 	took := time.Since(start)
+	if c.rtt = took / 2; c.quic() {
+		c.rtt = took
+	}
 	p.lastOpen.Store(int64(took))
 	p.event(Event{Kind: Connected, Address: c.addr, Browser: c.browser, Took: took})
 	c.freeAt, c.seen = time.Now(), wallClock()
@@ -427,9 +442,6 @@ func (p *pool) connect(bulk bool) error {
 	start := func() {
 		addr := left[0]
 		left, running = left[1:], append(running, addr)
-		p.mu.Lock()
-		p.lastDial = time.Now()
-		p.mu.Unlock()
 		go func() {
 			c, err := p.open(ctx, addr, bulk)
 			select {
@@ -503,9 +515,25 @@ func noServer(errs []error) error {
 	return because(why, all)
 }
 
-// enough tells that a good connection of this kind is there already; p.mu is held.
+// enough tells that the connection that has just been opened is not needed any more;
+// p.mu is held.
 func (p *pool) enough(bulk bool) bool {
-	return slices.ContainsFunc(p.carriers, func(c *carrier) bool { return c.bulk == bulk && c.doubt == nil && c.way.canOpen() })
+	same, tcp := 0, 0
+	for _, c := range p.carriers {
+		if c.doubt != nil || !c.way.canOpen() {
+			continue
+		}
+		if c.bulk == bulk {
+			same++
+		}
+		if !c.quic() {
+			tcp++
+		}
+	}
+	if bulk && p.wide {
+		return tcp >= p.cfg.Connections
+	}
+	return same > 0
 }
 
 func (p *pool) avoided(addr string) bool {
@@ -718,82 +746,141 @@ func (p *pool) warm(ctx context.Context) error {
 	return err
 }
 
-// spreadFrom is how many streams at once make it worth to spread them.
-const spreadFrom = 4
-
 // pick returns the connection for a stream. When it is better to wait, it returns a
 // channel that tells when to ask again and for how long it is worth waiting. A stream that
 // has waited longer takes what there is, or needs a new connection if there is nothing.
-//
-// A lost packet stops everything in a TCP connection. So without HTTP/3 streams use both
-// connections in turn, as long as there is no big transfer in the second one.
 func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var first, second, doubted *carrier
+	var best, doubted *carrier
 	for _, c := range p.carriers {
 		if p.slept(c); c.doubt != nil {
 			doubted = c
 			continue
 		}
-		if !c.way.canOpen() {
-			continue
-		}
-		if c.bulk {
-			second = c
-		} else if first == nil {
-			first = c
+		if c.way.canOpen() && (best == nil || best.bulk && !c.bulk || best.bulk == c.bulk && c.big < best.big) {
+			best = c
 		}
 	}
-	best := first
-	switch {
-	case first == nil && second == nil:
+	if best == nil {
 		if doubted != nil {
 			return nil, doubted.doubt, p.t.Doubt - waited
 		}
 		return nil, nil, 0
-	case first == nil: // it does for now
-		best = second
+	}
+	if best.bulk { // it does for now
 		p.extra(false)
-	case first.quic() || p.cfg.Connections < 2:
-	case second == nil && len(first.streams) >= spreadFrom:
-		p.extra(true)
-	case second != nil && second.big == 0 && len(second.streams) < len(first.streams):
-		best = second
 	}
 	best.streams[m] = true
 	return best, nil, 0
 }
 
-// takeBulk returns the connection for big transfers and opens it when needed. It returns
-// nil if a stream should stay where it is.
-func (p *pool) takeBulk(from *carrier, m *meter) *carrier {
+// wideLine is how much on the way at once is too much for one TCP connection: with the
+// usual settings of Linux its buffers end at about 3 MB.
+const wideLine = 2 << 20
+
+// place finds a connection for a big transfer and returns it, which may be the one where
+// the transfer is already, or nil if nothing better can be had.
+//
+// Big transfers leave HTTP/3, because it costs more work, for a TCP connection that has
+// nothing else in it. Without HTTP/3 it is the other way around: the big one has got the
+// connection up to speed, so it stays there and the small ones leave.
+func (p *pool) place(from *carrier, m *meter) *carrier {
 	if p.cfg.Connections < 2 {
 		return nil
 	}
-	if from.bulk { // it is there already, and the others should know
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		from.streams[m] = true
-		from.big++
-		return from
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m.big {
+		return nil
 	}
-	for first := true; ; first = false {
-		p.mu.Lock()
+	if speed := max(from.down.speed(), from.up.speed()); speed*from.rtt.Seconds() > wideLine {
+		p.wide = true
+	}
+	take := func(c *carrier) *carrier {
+		c.streams[m], m.big, m.at = true, true, c
+		c.big++
+		return c
+	}
+	if !from.quic() {
+		var other *carrier
 		for _, c := range p.carriers {
-			if c.bulk && c.doubt == nil && c.way.canOpen() {
-				c.streams[m] = true
-				c.big++
-				p.mu.Unlock()
-				return c
+			if c != from && !c.quic() && c.doubt == nil && c.way.canOpen() {
+				other = c
 			}
 		}
-		opening := p.extra(true)
-		p.mu.Unlock()
-		if !first || opening == nil {
+		switch {
+		case p.wide && other != nil && from.big > other.big, !from.bulk && !p.wide && other != nil && other.big > 0:
+			return take(other)
+		case !from.bulk:
+			from.bulk = true
+			if other != nil {
+				other.bulk = false
+			} else {
+				p.extra(false)
+			}
+			go p.evacuate(from)
+		}
+		return take(from)
+	}
+	for first := true; ; first = false {
+		var best *carrier
+		tcp := 0
+		for _, c := range p.carriers {
+			if c.quic() || c.doubt != nil || !c.way.canOpen() {
+				continue
+			}
+			tcp++
+			if c.bulk && (best == nil || c.big < best.big) {
+				best = c
+			}
+		}
+		if best != nil && (best.big == 0 || !p.wide || tcp >= p.cfg.Connections || !first) {
+			return take(best)
+		}
+		if !first {
 			return nil
 		}
+		opening := p.extra(true)
+		if opening == nil {
+			if best == nil {
+				return nil
+			}
+			return take(best)
+		}
+		p.mu.Unlock()
 		<-opening
+		p.mu.Lock()
+	}
+}
+
+// mostEvacuated is how many streams leave a connection at once: a page has not many more.
+const mostEvacuated = 32
+
+// evacuate moves the small streams of a connection away from a big one.
+func (p *pool) evacuate(from *carrier) {
+	p.mu.Lock()
+	opening := p.opening
+	p.mu.Unlock()
+	if opening != nil {
+		<-opening
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if from.big == 0 {
+		return // it is over already
+	}
+	i := slices.IndexFunc(p.carriers, func(c *carrier) bool { return !c.bulk && c.doubt == nil && c.way.canOpen() })
+	if i < 0 {
+		return
+	}
+	to, n := p.carriers[i], 0
+	for m := range from.streams {
+		if s := m.stream; s != nil && !m.big && n < mostEvacuated {
+			n++
+			to.streams[m] = true
+			go s.leave(to)
+		}
 	}
 }
 
@@ -803,7 +890,7 @@ func (p *pool) extra(bulk bool) <-chan struct{} {
 	if p.opening != nil {
 		return p.opening
 	}
-	if time.Since(p.lastDial) < p.t.Spacing && !bulk || p.extras.rest(p.t.Spacing, p.t.Penalty) > 0 {
+	if p.extras.rest(p.t.Spacing, p.t.Penalty) > 0 {
 		return nil
 	}
 	done := make(chan struct{})
@@ -819,17 +906,22 @@ func (p *pool) extra(bulk bool) <-chan struct{} {
 	return done
 }
 
-// releaseBulk is the opposite of takeBulk.
-func (p *pool) releaseBulk(c *carrier, m *meter) {
+// enter makes a stream known, so that it can be asked to leave.
+func (p *pool) enter(s *stream) {
 	p.mu.Lock()
-	c.big--
-	p.mu.Unlock()
-	p.release(c, m) // does no harm twice
+	defer p.mu.Unlock()
+	s.meter.stream = s
 }
 
 func (p *pool) release(c *carrier, m *meter) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(c.streams, m)
-	c.freeAt = time.Now()
+	if c.streams[m] {
+		delete(c.streams, m)
+		c.freeAt = time.Now()
+		if m.big && c.big > 0 && m.at == c {
+			c.big--
+			m.big, m.at = false, nil
+		}
+	}
 }
