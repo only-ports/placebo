@@ -13,6 +13,7 @@ type pretended struct {
 	sent    int64
 	arrived float64
 	past    []arrival // the last round trip
+	loss    float64
 }
 
 type arrival struct {
@@ -38,7 +39,8 @@ func (p *pretended) settle() float64 {
 
 func (p *pretended) look() (lineState, bool) {
 	acked := p.settle()
-	return lineState{waiting: p.sent - int64(acked), delivered: uint64(acked), minRTT: p.rtt}, true
+	return lineState{waiting: p.sent - int64(acked), delivered: uint64(acked), minRTT: p.rtt,
+		packets: uint32(p.sent / 1400), repeated: uint32(float64(p.sent/1400) * p.loss)}, true
 }
 
 // What another connection has found out may be far too little.
@@ -57,6 +59,25 @@ func TestGovernorLearnsAndGrows(t *testing.T) {
 		}
 		if g.best < 0.95*line.rate {
 			t.Errorf("%.0f Mbit/s of 700", g.best*8/1e6)
+		}
+	})
+}
+
+func TestGovernorLeavesLossyLines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, loss := range []float64{0, 0.02} {
+			line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: loss}
+			g := &governor{line: line}
+			for start := time.Now(); time.Since(start) < 3*time.Second && !g.away.After(time.Now()); {
+				n := g.atOnce()
+				g.pass(n)
+				line.settle()
+				line.sent += int64(n)
+				g.wrote(n)
+			}
+			if gone := g.away.After(time.Now()); gone != (loss > 0) {
+				t.Errorf("%.0f%% loss: gone %v", 100*loss, gone)
+			}
 		}
 	})
 }

@@ -21,12 +21,17 @@ type governor struct {
 	best     float64
 	grows    int // rounds without growth, the line is full after some
 	full     bool
+
+	judged lineState // when losses were looked at last
+	away   time.Time // does nothing until then
 }
 
 type lineState struct {
 	waiting   int64  // bytes on the way or to be sent. Those that have arrived behind a lost one do not count
 	delivered uint64 // bytes since the start, with them
 	minRTT    time.Duration
+
+	packets, repeated uint32 // since the start
 }
 
 const (
@@ -34,9 +39,16 @@ const (
 	governorStart  = 3.0 // times what the line holds, while its speed is not known yet
 	governorGrow   = 2.0 // when it has turned out to be faster than thought
 	governorSteady = 1.2 // later
-	governorNear   = 3 * time.Millisecond
-	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
-	governorFirst  = 256 << 10            // at least, until the speed is known
+	// A kernel that repairs losses all the time lets only as much be on its way as there is
+	// already. Held back by a governor that becomes less and less, so on a line that loses
+	// packets by itself the queue has to stay.
+	governorLossy  = 0.004 // of the packets
+	governorJudge  = 300   // packets
+	governorLeaves = 30 * time.Second
+
+	governorNear  = 3 * time.Millisecond
+	governorPiece = 5 * time.Millisecond // of the line, how much is written at once
+	governorFirst = 256 << 10            // at least, until the speed is known
 )
 
 // pass waits until n bytes more may be written. When they are, wrote has to be called.
@@ -50,6 +62,11 @@ func (g *governor) pass(n int) {
 		}
 		waiting := now.waiting + g.promised // several streams may ask at once
 		g.look(now, waiting)
+		if g.away.After(time.Now()) {
+			g.promised += int64(n)
+			g.mu.Unlock()
+			return
+		}
 		limit, best := g.limit, g.best
 		if !g.full {
 			limit = max(limit, governorFirst)
@@ -85,6 +102,16 @@ func (g *governor) look(s lineState, waiting int64) {
 	}
 	old := g.last
 	g.last, g.lastAt = s, now
+	if g.away.After(now) {
+		g.judged = s
+		return
+	}
+	if sent := s.packets - g.judged.packets; sent > governorJudge {
+		if g.full && float64(s.repeated-g.judged.repeated) > governorLossy*float64(sent) {
+			g.away = now.Add(governorLeaves)
+		}
+		g.judged = s
+	}
 	if old.minRTT == 0 || passed > 4*round { // too long ago to tell a speed
 		return
 	}
