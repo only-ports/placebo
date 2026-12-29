@@ -2,13 +2,14 @@ package placebo
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/x509"
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,7 +23,7 @@ type ClientConfig struct {
 
 	Browser     string    // a family or BrowserAuto, which is the default
 	Browsers    []Browser // newer captures than the built-in ones, the newest first
-	Connections int       // at most, 2 by default: a download should not stand in the way of a call
+	Connections int       // at most, 2 by default: big transfers go through one of their own
 
 	// Dial is the way to the network, a net.Dialer by default. A program that catches
 	// all traffic of a device has to lead these connections past itself.
@@ -41,20 +42,18 @@ func ClientFrom(l Link) ClientConfig {
 
 // ClientTuning has internal numbers. Any version may change or drop them.
 type ClientTuning struct {
-	Connect  time.Duration // TCP, and then TLS
-	Hurry    time.Duration // the next address is tried without waiting for this one to fail
-	Silence  time.Duration // no answer to what we sent: ask with a ping
-	Ping     time.Duration // no answer to the ping: the connection is frozen
-	Penalty  time.Duration // how long a frozen address is avoided
-	Idle     time.Duration // close a connection nobody uses
-	Spacing  time.Duration // between extra connections
-	Tick     time.Duration // between looks at a connection
-	Busy     int           // streams per connection that justify one more
-	Pause    time.Duration // a stream silent for longer starts counting anew
-	Heavy    int64         // bytes without a pause that make a download
-	Patience time.Duration // how long a stream waits for a connection that suits it better
-	Doubt    time.Duration // how long it waits for one that has to prove it is alive
-	Again    time.Duration // before the servers are tried once more, longer after every failure
+	Connect time.Duration // TCP, and then TLS
+	Hurry   time.Duration // the next address is tried without waiting for this one to fail
+	Silence time.Duration // no answer to what we sent: ask with a ping
+	Ping    time.Duration // no answer to the ping: the connection is frozen
+	Penalty time.Duration // how long a frozen address is avoided
+	Idle    time.Duration // close a connection nobody uses
+	Spacing time.Duration // between extra connections
+	Tick    time.Duration // between looks at a connection
+	Pause   time.Duration // a stream silent for longer starts counting anew
+	Heavy   int64         // bytes without a pause that make a big transfer
+	Doubt   time.Duration // how long it waits for one that has to prove it is alive
+	Again   time.Duration // before the servers are tried once more, longer after every failure
 }
 
 // DefaultClientTuning returns the numbers used without ClientConfig.Tuning.
@@ -62,8 +61,8 @@ func DefaultClientTuning() ClientTuning {
 	return ClientTuning{
 		Connect: 5 * time.Second, Hurry: 1500 * time.Millisecond, Silence: 3 * time.Second, Ping: 3 * time.Second,
 		Penalty: 5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
-		Idle:    90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond, Busy: 8,
-		Pause: 2 * time.Second, Heavy: 2 << 20, Patience: 2 * time.Second, Doubt: time.Second,
+		Idle:    90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
+		Pause: 2 * time.Second, Heavy: 256 << 10, Doubt: time.Second,
 		Again: 200 * time.Millisecond,
 	}
 }
@@ -179,13 +178,17 @@ func (c *Client) Splice(ctx context.Context, app net.Conn, network, address stri
 	defer s.Close()
 	defer context.AfterFunc(ctx, func() { s.Close() })()
 	go func() {
-		if _, err := io.Copy(s.out, struct{ io.Reader }{g}); err != nil {
+		if _, err := s.out.ReadFrom(g); err != nil {
 			s.Close()
 			return
 		}
 		_ = s.CloseWrite()
 	}()
-	_, err = io.Copy(struct{ io.Writer }{app}, s.in)
+	_, err = s.in.WriteTo(app)
+	var here writeError
+	if errors.As(err, &here) {
+		return here.error
+	}
 	return err
 }
 
@@ -202,7 +205,7 @@ func (c *Client) Check(ctx context.Context, size int) (time.Duration, error) {
 	}
 	defer s.Close()
 	defer context.AfterFunc(ctx, func() { s.Close() })()
-	n, err := io.Copy(io.Discard, s.in)
+	n, err := s.in.WriteTo(io.Discard)
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -243,58 +246,95 @@ func (c *Client) open(ctx context.Context, r request, app *greeting) (*stream, e
 
 // stream carries one TCP connection or UDP flow.
 type stream struct {
-	in     *frameReader
-	out    *frameWriter
-	up     *io.PipeWriter
-	cancel context.CancelFunc
-	local  net.Addr
+	*flow
+	client  *Client
+	id      streamID // empty if it can not move
+	meter   *meter
+	carrier *carrier // that it began in
+	local   net.Addr
+	ending  sync.Once
+	moving  atomic.Bool
+
+	mu    sync.Mutex
+	other *carrier // that it goes on in
 }
 
-// CloseWrite tells the server that there is nothing more to send.
-func (s *stream) CloseWrite() error { return s.up.Close() }
-
 func (s *stream) Close() error {
-	s.cancel()
-	return s.up.CloseWithError(context.Canceled)
+	err := s.flow.Close()
+	s.ending.Do(func() {
+		s.client.pool.release(s.carrier, s.meter)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.other != nil {
+			s.client.pool.release(s.other, s.meter)
+		}
+	})
+	return err
+}
+
+// count is called for everything that goes in either direction.
+func (s *stream) count(n int) {
+	t := s.client.pool.t
+	s.meter.add(n, t.Pause)
+	if s.id != (streamID{}) && s.meter.run.Load() >= t.Heavy && s.moving.CompareAndSwap(false, true) {
+		go s.goOn()
+	}
+}
+
+// goOn moves a stream that has turned out to be a big transfer to the connection for
+// such. A lost packet or a full queue there does not stop the others.
+func (s *stream) goOn() {
+	c := s.client.pool.takeBulk(s.carrier, s.meter)
+	if c == nil {
+		time.AfterFunc(s.client.pool.t.Spacing, func() { s.moving.Store(false) }) // maybe later
+		return
+	}
+	s.mu.Lock()
+	s.other = c // counted already
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), s.client.pool.t.Silence+s.client.pool.t.Ping)
+	defer cancel()
+	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id}.seal(s.client.cfg.Key, c.binding)
+	p, err := c.way.open(cookie)
+	if err != nil {
+		return // the server has not heard of it
+	}
+	p.later()
+	if fields, err := p.wait(ctx); err != nil {
+		s.lost() // whether the server has moved is not known
+		p.cancel()
+	} else if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil || !s.flow.goOn(p) {
+		p.cancel()
+	}
 }
 
 func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request, app *greeting) (*stream, error) {
-	// The stream outlives ctx, which covers only the opening.
-	sctx, cancel := context.WithCancel(context.Background())
-	done := sync.OnceFunc(func() { cancel(); c.pool.release(conn, m) })
-	stop := context.AfterFunc(ctx, done)
-	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(sctx, http.MethodPost, "https://"+c.cfg.Name+"/", pr)
-	if err != nil {
-		done()
-		return nil, err
+	if r.kind == kindTCP {
+		_, _ = rand.Read(r.stream[:])
 	}
 	cookie, signature := r.seal(c.cfg.Key, conn.binding)
-	req.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
-	pause := c.pool.t.Pause
-	out := &frameWriter{w: meteredWriter{pw, func(n int) { m.add(n, true, pause) }}}
-	answered, early := make(chan struct{}), make(chan bool, 1)
-	go func() { early <- app.sendEarly(out, answered) }()
-	resp, err := conn.h2.RoundTrip(req)
-	close(answered)
-	if !stop() && err == nil {
-		resp.Body.Close()
-		err = ctx.Err()
+	p, err := conn.way.open(cookie)
+	if err != nil {
+		c.pool.release(conn, m)
+		return nil, err
 	}
+	s := &stream{flow: newFlow(p), client: c, id: r.stream, meter: m, carrier: conn, local: conn.conn.LocalAddr()}
+	s.in.count = s.count
+	s.out.count = s.count
+	answered, early := make(chan struct{}), make(chan bool, 1)
+	go func() { early <- app.sendEarly(&s.out, answered) }()
+	fields, err := p.wait(ctx)
+	close(answered)
 	if err == nil {
-		if err = checkAnswer(resp, c.cfg.Key, conn.binding, signature); err != nil {
-			resp.Body.Close()
-		}
+		err = checkAnswer(fields, c.cfg.Key, conn.binding, signature)
 	}
 	if err != nil {
-		done()
-		pw.CloseWithError(err)
+		s.Close()
 		<-early // the next attempt sends the same
 		return nil, err
 	}
 	if <-early {
 		app.first = app.first[app.hello:]
 	}
-	return &stream{in: &frameReader{r: meteredReader{resp.Body, func(n int) { m.add(n, false, pause) }}},
-		out: out, up: pw, cancel: done, local: conn.conn.LocalAddr()}, nil
+	return s, nil
 }

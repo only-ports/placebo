@@ -52,8 +52,8 @@ func newWorld(t *testing.T, change func(*ServerConfig, *ClientConfig, *ClientTun
 			return new(net.Dialer).DialContext(ctx, network, address)
 		}}
 	tm := ClientTuning{Connect: time.Second, Hurry: 500 * time.Millisecond, Silence: 200 * time.Millisecond, Ping: 200 * time.Millisecond,
-		Penalty: time.Minute, Idle: time.Minute, Spacing: 0, Tick: 20 * time.Millisecond, Busy: 8,
-		Pause: 500 * time.Millisecond, Heavy: 1 << 20, Patience: time.Second, Doubt: 200 * time.Millisecond, Again: 20 * time.Millisecond}
+		Penalty: time.Minute, Idle: time.Minute, Spacing: 0, Tick: 20 * time.Millisecond,
+		Pause: 500 * time.Millisecond, Heavy: 256 << 10, Doubt: 200 * time.Millisecond, Again: 20 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	cl := ClientConfig{Name: "site.test", Key: access.Key, Pin: pin, Browser: BrowserChrome, Tuning: &tm,
 		Event: func(e Event) {

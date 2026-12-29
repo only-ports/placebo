@@ -5,14 +5,17 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net"
+	"sync"
 )
 
-// Both bodies of a stream are sequences of frames, see docs/protocol.md. Only the
+// Both directions of a stream are sequences of frames, see docs/protocol.md. Only the
 // first frames are padded: that is where a TLS handshake inside the tunnel shows
 // itself by the sizes of its messages.
 const (
 	frameHeader  = 4
-	maxFrameData = 16<<10 - frameHeader
+	maxFrameData = 16<<10 - frameHeader // that a frame may hold
+	sentData     = h2MaxPayload - frameHeader
 	paddedFrames = 8
 
 	frameKindShift = 14
@@ -21,6 +24,7 @@ const (
 	kindControl    = 1
 
 	controlBroken = 1
+	controlMoved  = 2
 )
 
 func paddingFor(n int) int {
@@ -30,115 +34,366 @@ func paddingFor(n int) int {
 	return rand.IntN(256)
 }
 
-var zeros [64 + 1024]byte
-
-type frameWriter struct {
-	w     io.Writer
-	flush func() error // may be nil
-	sent  int
-	buf   []byte
+// sender is where frames go: a stream of HTTP/2 or of HTTP/3.
+type sender interface {
+	// begin waits for the right to send at least so many bytes and returns how many may
+	// be sent, up to want. Then frame is called for them, and end.
+	begin(least, want int) (int, error)
+	frame(b []byte) error // b without its first h2Head bytes, which it may use
+	end(error) error
+	CloseWrite() error
 }
 
-func (f *frameWriter) frame(kind int, content []byte) error {
-	pad := 0
-	if f.sent < paddedFrames {
-		pad = paddingFor(len(content))
-		f.sent++
+// source is where they come from.
+type source interface {
+	take([]piece) ([]piece, error) // waits for something
+	consumed(int)                  // tells how much of it has been used
+	leave()                        // nothing more will be taken
+}
+
+const (
+	headroom  = h2Head + frameHeader // free space in front of data that is sent in place
+	atOnce    = 4                    // frames in a batch
+	leastSent = 1 << 10              // a window with less room than this is waited for
+)
+
+// sendBuffers are for reading from an application right into a batch.
+var sendBuffers = sync.Pool{New: func() any { b := make([]byte, headroom+atOnce*sentData); return &b }}
+
+type frameWriter struct {
+	to   sender
+	move chan sender // where to go on, may be nil
+	busy sync.Mutex  // of who is sending
+	sent int
+	buf  []byte // of frames with padding
+
+	count func(int) // of data that has gone, may be nil
+
+	mu       sync.Mutex // for changing to, and for
+	finished bool
+}
+
+// follow goes over to another stream if there is one. A silent direction has to do it
+// too: the old stream may end long before the new one.
+func (f *frameWriter) follow() error {
+	f.busy.Lock()
+	defer f.busy.Unlock()
+	return f.followLocked()
+}
+
+func (f *frameWriter) followLocked() error {
+	select {
+	case next := <-f.move:
+		if err := f.whole(kindControl, []byte{controlMoved}); err != nil {
+			return err
+		}
+		if err := f.to.CloseWrite(); err != nil {
+			return err
+		}
+		f.mu.Lock()
+		f.to = next
+		finished := f.finished
+		f.mu.Unlock()
+		if finished { // while this was going on
+			return next.CloseWrite()
+		}
+	default:
 	}
-	f.buf = binary.BigEndian.AppendUint16(f.buf[:0], uint16(kind<<frameKindShift|len(content)))
-	f.buf = binary.BigEndian.AppendUint16(f.buf, uint16(pad))
-	f.buf = append(f.buf, content...)
-	f.buf = append(f.buf, zeros[:pad]...)
-	_, err := f.w.Write(f.buf)
+	return nil
+}
+
+// finish tells that there is nothing more to send. It may be called at any time.
+func (f *frameWriter) finish() error {
+	f.mu.Lock()
+	f.finished = true
+	to := f.to
+	f.mu.Unlock()
+	return to.CloseWrite()
+}
+
+// sendInPlace sends the data b[headroom:]. It spoils b: headers are written over what has
+// already gone.
+func (f *frameWriter) sendInPlace(b []byte) (int, error) {
+	f.busy.Lock()
+	defer f.busy.Unlock()
+	if err := f.followLocked(); err != nil {
+		return 0, err
+	}
+	pos := headroom
+	for pos < len(b) {
+		n, err := f.batch(b, pos)
+		if f.count != nil {
+			f.count(n)
+		}
+		if pos += n; err != nil {
+			return pos - headroom, err
+		}
+	}
+	return pos - headroom, nil
+}
+
+func (f *frameWriter) batch(b []byte, pos int) (int, error) {
+	left := len(b) - pos
+	if f.sent < paddedFrames {
+		n := min(left, sentData-255)
+		pad := min(paddingFor(n), sentData-n)
+		got, err := f.to.begin(min(leastSent, frameHeader+n+pad), frameHeader+n+pad)
+		if err != nil {
+			return 0, err
+		}
+		n = min(n, got-frameHeader)
+		pad = min(pad, got-frameHeader-n)
+		return n, f.to.end(f.padded(kindData, b[pos:pos+n], pad))
+	}
+	left = min(left, atOnce*sentData)
+	want := left + (left+sentData-1)/sentData*frameHeader
+	got, err := f.to.begin(min(leastSent, want), want)
+	if err != nil {
+		return 0, err
+	}
+	start := pos
+	for got > frameHeader && pos-start < left && err == nil {
+		n := min(left-(pos-start), sentData, got-frameHeader)
+		frame := b[pos-headroom : pos+n]
+		putFrameHeader(frame[h2Head:], kindData, n, 0)
+		err = f.to.frame(frame)
+		pos += n
+		got -= frameHeader + n
+	}
+	return pos - start, f.to.end(err)
+}
+
+func putFrameHeader(b []byte, kind, size, pad int) {
+	binary.BigEndian.PutUint16(b, uint16(kind<<frameKindShift|size))
+	binary.BigEndian.PutUint16(b[2:], uint16(pad))
+}
+
+var zeros [64 + 1024]byte
+
+func (f *frameWriter) padded(kind int, content []byte, pad int) error {
+	f.sent++
+	f.buf = append(f.buf[:0], zeros[:headroom]...)
+	putFrameHeader(f.buf[h2Head:], kind, len(content), pad)
+	f.buf = append(append(f.buf, content...), zeros[:pad]...)
+	err := f.to.frame(f.buf)
+	if f.sent >= paddedFrames && kind == kindData {
+		f.buf = nil
+	}
 	return err
 }
 
-func (f *frameWriter) end() error {
-	if f.flush == nil {
-		return nil
+// whole sends one frame that must not be cut.
+func (f *frameWriter) whole(kind int, content []byte) error {
+	pad := 0
+	if f.sent < paddedFrames {
+		pad = min(paddingFor(len(content)), sentData-len(content))
 	}
-	return f.flush()
+	size := frameHeader + len(content) + pad
+	if _, err := f.to.begin(size, size); err != nil {
+		return err
+	}
+	return f.to.end(f.padded(kind, content, pad))
+}
+
+func (f *frameWriter) control(content ...byte) error {
+	f.busy.Lock()
+	defer f.busy.Unlock()
+	return f.whole(kindControl, content)
 }
 
 // Write sends a part of a sequence of bytes.
 func (f *frameWriter) Write(p []byte) (int, error) {
+	b := sendBuffers.Get().(*[]byte)
+	defer sendBuffers.Put(b)
 	done := 0
 	for done < len(p) {
-		n := min(len(p)-done, maxFrameData)
-		if err := f.frame(kindData, p[done:done+n]); err != nil {
+		n := copy((*b)[headroom:], p[done:])
+		sent, err := f.sendInPlace((*b)[:headroom+n])
+		if done += sent; err != nil {
 			return done, err
 		}
-		done += n
 	}
-	return done, f.end()
+	return done, nil
 }
 
-// broken tells the other side that the data is not complete, and why.
-func (f *frameWriter) broken(why Reason) error {
-	if err := f.frame(kindControl, []byte{controlBroken, codeOf(why)}); err != nil {
-		return err
+// ReadFrom sends all that an application says until its end.
+func (f *frameWriter) ReadFrom(r io.Reader) (total int64, err error) {
+	b := sendBuffers.Get().(*[]byte)
+	defer sendBuffers.Put(b)
+	for {
+		n, rerr := r.Read((*b)[headroom:])
+		if n > 0 {
+			sent, err := f.sendInPlace((*b)[:headroom+n])
+			if total += int64(sent); err != nil {
+				return total, writeError{err}
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
 	}
-	return f.end()
 }
+
+// writeError tells an error of the way out from one of the way in.
+type writeError struct{ error }
+
+func (e writeError) Unwrap() error { return e.error }
+
+// broken tells the other side that the data is not complete, and why.
+func (f *frameWriter) broken(why Reason) error { return f.control(controlBroken, codeOf(why)) }
 
 var errFrame = errors.New("malformed frame")
 
+// frameReader takes frames apart without copying data.
 type frameReader struct {
-	r    io.Reader
-	data int // left in the current frame
-	pad  int
-	err  error
+	from source
+	move chan source // where a stream that has moved goes on
+
+	q    []piece
+	i    int // the piece that is being read
+	off  int // in it
+	size int // of all pieces
+
+	fresh   bool // a data frame has begun and nothing of it was read
+	data    int  // left in the current frame
+	pad     int
+	control int
+	known   []byte // of a control frame, the start
+	head    [frameHeader]byte
+	have    int // of head
+	err     error
+
+	count func(int) // of data that has come, may be nil
 }
 
-// next goes to the next data frame.
-func (f *frameReader) next() error {
-	for {
-		if f.pad > 0 {
-			if _, err := io.CopyN(io.Discard, f.r, int64(f.pad)); err != nil {
-				return noEOF(err)
+// refill gives back what has been read and waits for more.
+func (f *frameReader) refill() error {
+	f.drop()
+	var err error
+	if f.q, err = f.from.take(f.q); err != nil {
+		if errors.Is(err, io.EOF) && (f.data > 0 || f.pad > 0 || f.have > 0 || f.control > 0) {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	f.size = 0
+	for _, p := range f.q {
+		f.size += len(p.b)
+	}
+	if f.count != nil {
+		f.count(f.size)
+	}
+	return nil
+}
+
+func (f *frameReader) drop() {
+	for _, p := range f.q {
+		p.release()
+	}
+	clear(f.q)
+	f.q, f.i, f.off = f.q[:0], 0, 0
+	if f.size > 0 {
+		f.from.consumed(f.size)
+		f.size = 0
+	}
+}
+
+// rest is what can be read without waiting, up to the end of a piece.
+func (f *frameReader) rest() []byte {
+	for f.i < len(f.q) {
+		if b := f.q[f.i].b[f.off:]; len(b) > 0 {
+			return b
+		}
+		f.i, f.off = f.i+1, 0
+	}
+	return nil
+}
+
+// next goes to the next data frame. Without wait it returns false if that has not come yet.
+func (f *frameReader) next(wait bool) (bool, error) {
+	for !f.fresh {
+		b := f.rest()
+		if b == nil {
+			if !wait {
+				return false, nil
 			}
-			f.pad = 0
+			if err := f.refill(); err != nil {
+				return false, f.fail(err)
+			}
+			continue
 		}
-		var h [frameHeader]byte
-		if _, err := io.ReadFull(f.r, h[:]); err != nil {
-			return err // a clean EOF is possible only between frames
-		}
-		first, second := int(binary.BigEndian.Uint16(h[:])), int(binary.BigEndian.Uint16(h[2:]))
-		kind, size := first>>frameKindShift, first&frameLength
-		if kind > kindControl || size > maxFrameData || second > frameLength || kind == kindControl && size == 0 {
-			return because(ReasonBroken, errFrame)
-		}
-		f.pad = second
-		if kind == kindData {
-			f.data = size
-			return nil
-		}
-		if err := f.control(size); err != nil {
-			return err
+		switch {
+		case f.control > 0:
+			if !wait {
+				return false, nil // it may take away what has been gathered
+			}
+			n := min(f.control, len(b))
+			f.known = append(f.known, b[:min(n, 2-min(2, len(f.known)))]...)
+			f.off += n
+			if f.control -= n; f.control == 0 {
+				if err := f.obey(); err != nil {
+					return false, f.fail(err)
+				}
+			}
+		case f.pad > 0:
+			n := min(f.pad, len(b))
+			f.off += n
+			f.pad -= n
+		default:
+			n := copy(f.head[f.have:], b)
+			f.off += n
+			if f.have += n; f.have < frameHeader {
+				continue
+			}
+			f.have = 0
+			first, pad := int(binary.BigEndian.Uint16(f.head[:])), int(binary.BigEndian.Uint16(f.head[2:]))
+			kind, size := first>>frameKindShift, first&frameLength
+			if kind > kindControl || size > maxFrameData || pad > frameLength || kind == kindControl && size == 0 {
+				return false, f.fail(because(ReasonBroken, errFrame))
+			}
+			f.pad = pad
+			if kind == kindControl {
+				f.control, f.known = size, f.known[:0]
+			} else {
+				f.data, f.fresh = size, true
+			}
 		}
 	}
+	return true, nil
 }
 
-func (f *frameReader) control(size int) error {
-	var b [2]byte
-	known := b[:min(size, len(b))]
-	if _, err := io.ReadFull(f.r, known); err != nil {
-		return noEOF(err)
-	}
-	if b[0] == controlBroken {
-		if size < 2 {
+// obey does what a control frame says.
+func (f *frameReader) obey() error {
+	switch f.known[0] {
+	case controlBroken:
+		if len(f.known) < 2 {
 			return because(ReasonBroken, errFrame)
 		}
-		return because(ReasonBroken, &Error{Reason: reasonOf(b[1])})
+		return because(ReasonBroken, &Error{Reason: reasonOf(f.known[1])})
+	case controlMoved:
+		if f.move == nil {
+			return because(ReasonBroken, errFrame)
+		}
+		f.drop() // nothing but padding follows
+		f.pad = 0
+		f.from.leave()
+		from, ok := <-f.move
+		if !ok {
+			return io.ErrUnexpectedEOF
+		}
+		f.from = from
 	}
-	_, err := io.CopyN(io.Discard, f.r, int64(size-len(known)))
-	return noEOF(err)
+	return nil
 }
 
 // fail remembers an error: nothing can be read after it.
 func (f *frameReader) fail(err error) error {
 	if err != nil && f.err == nil {
 		f.err = err
+		f.drop()
 	}
 	return err
 }
@@ -152,16 +407,83 @@ func (f *frameReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for f.data == 0 {
-		if err := f.next(); err != nil {
-			return 0, f.fail(err)
+		f.fresh = false
+		if _, err := f.next(true); err != nil {
+			return 0, err
 		}
 	}
-	n, err := f.r.Read(p[:min(len(p), f.data)])
-	f.data -= n
-	if f.data > 0 || f.pad > 0 {
-		err = noEOF(err)
+	done := 0
+	for done < len(p) && f.data > 0 {
+		b := f.rest()
+		if b == nil {
+			if done > 0 {
+				break
+			}
+			if err := f.refill(); err != nil {
+				return 0, f.fail(err)
+			}
+			continue
+		}
+		n := copy(p[done:], b[:min(len(b), f.data)])
+		f.off += n
+		f.data -= n
+		done += n
 	}
-	return n, f.fail(err)
+	return done, nil
+}
+
+// WriteTo gives everything to an application until the end.
+func (f *frameReader) WriteTo(w io.Writer) (total int64, err error) {
+	if f.err != nil {
+		return 0, ended(f.err)
+	}
+	var all [][]byte
+	for {
+		all = all[:0]
+		size := 0
+		for {
+			for f.data == 0 {
+				f.fresh = false
+				if ok, err := f.next(size == 0); err != nil {
+					return total, ended(err)
+				} else if !ok {
+					break
+				}
+			}
+			b := f.rest()
+			if b == nil || f.data == 0 {
+				if size > 0 {
+					break
+				}
+				if err := f.refill(); err != nil {
+					return total, ended(f.fail(err))
+				}
+				continue
+			}
+			b = b[:min(len(b), f.data)]
+			f.off += len(b)
+			f.data -= len(b)
+			size += len(b)
+			all = append(all, b)
+		}
+		out := net.Buffers(all)
+		n, err := out.WriteTo(w)
+		if total += n; err != nil {
+			f.drop()
+			return total, writeError{err}
+		}
+		if f.rest() == nil {
+			f.drop() // do not hold memory while waiting
+		}
+	}
+}
+
+// ended turns the usual end of a sequence into no error.
+func ended(err error) error {
+	if err == io.EOF {
+		return nil
+	}
+	return err
 }
 
 // readDatagram returns the next datagram. What does not fit into p is lost.
@@ -169,15 +491,25 @@ func (f *frameReader) readDatagram(p []byte) (int, error) {
 	if f.err != nil {
 		return 0, f.err
 	}
-	if err := f.next(); err != nil {
-		return 0, f.fail(err)
+	f.fresh = false
+	if _, err := f.next(true); err != nil {
+		return 0, err
 	}
-	n, err := io.ReadFull(f.r, p[:min(len(p), f.data)])
-	if err == nil && n < f.data {
-		_, err = io.CopyN(io.Discard, f.r, int64(f.data-n))
+	done := 0
+	for f.data > 0 {
+		b := f.rest()
+		if b == nil {
+			if err := f.refill(); err != nil {
+				return 0, f.fail(err)
+			}
+			continue
+		}
+		n := min(len(b), f.data)
+		done += copy(p[done:], b[:n])
+		f.off += n
+		f.data -= n
 	}
-	f.data = 0
-	return n, f.fail(noEOF(err))
+	return done, nil
 }
 
 // noEOF turns the end of a body into an error where it must not end.

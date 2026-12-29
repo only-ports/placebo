@@ -13,13 +13,15 @@ import (
 )
 
 func (f *frameWriter) writeDatagram(p []byte) (int, error) {
-	if len(p) > maxFrameData {
+	if len(p) > sentData {
 		return 0, syscall.EMSGSIZE
 	}
-	if err := f.frame(kindData, p); err != nil {
+	f.busy.Lock()
+	defer f.busy.Unlock()
+	if err := f.whole(kindData, p); err != nil {
 		return 0, err
 	}
-	return len(p), f.end()
+	return len(p), nil
 }
 
 const (
@@ -55,7 +57,7 @@ func collect(read func([]byte) (int, error), alive func()) *backlog {
 			case err != nil && !onlyLost(err):
 				b.close(err)
 				return
-			case err != nil || n > maxFrameData:
+			case err != nil || n > sentData:
 			default:
 				alive()
 				if !b.put(slices.Clone(buf[:n])) {

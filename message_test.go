@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestRequestAddresses(t *testing.T) {
@@ -21,7 +22,7 @@ func TestRequestAddresses(t *testing.T) {
 			continue
 		}
 		cookie, _ := r.seal(Key{1}, nil)
-		sealed, ok := readSealed(&http.Request{Header: http.Header{"Cookie": {"other=1; sid=" + cookie}}})
+		sealed, ok := sealedIn([]hpack.HeaderField{{Name: ":method", Value: "POST"}, {Name: "cookie", Value: "other=1; sid=" + cookie}})
 		if !ok || !sealed.valid(Key{1}, nil) || sealed.valid(Key{2}, nil) || sealed.valid(Key{1}, []byte("another connection")) {
 			t.Errorf("%s: the signature does not work", address)
 		}
@@ -42,8 +43,8 @@ func TestRequestAddresses(t *testing.T) {
 
 func TestAnswers(t *testing.T) {
 	key, binding, signature := NewKey(), []byte("binding"), []byte("signature")
-	response := func(value string) *http.Response {
-		return &http.Response{Header: http.Header{"Set-Cookie": {"lang=en", "sid=" + value + "; Path=/"}}}
+	response := func(value string) []hpack.HeaderField {
+		return []hpack.HeaderField{{Name: "set-cookie", Value: "lang=en"}, {Name: "set-cookie", Value: "sid=" + value + "; Path=/"}}
 	}
 	ended := time.Unix(1800000000, 0)
 	for _, sent := range []error{nil, &Error{Reason: ReasonRefused}, &Error{Reason: ReasonEnded, Ended: ended}, errors.New("anything")} {
@@ -73,7 +74,7 @@ func TestAnswers(t *testing.T) {
 			t.Errorf("%q: %v", value, err)
 		}
 	}
-	if err := checkAnswer(&http.Response{}, key, binding, signature); ReasonOf(err) != ReasonKey {
+	if err := checkAnswer(nil, key, binding, signature); ReasonOf(err) != ReasonKey {
 		t.Error(err)
 	}
 }
@@ -131,7 +132,8 @@ func TestKeysAreNotPrinted(t *testing.T) {
 }
 
 func FuzzRequest(f *testing.F) {
-	for _, r := range []request{{version: 1, kind: kindTCP, host: "example.com", port: 443}, {version: 1, kind: kindCheck, size: 5}} {
+	for _, r := range []request{{version: 1, kind: kindTCP, host: "example.com", port: 443}, {version: 1, kind: kindCheck, size: 5},
+		{version: 2, kind: kindGoOn, stream: streamID{1}}} {
 		cookie, _ := r.seal(Key{}, nil)
 		raw, _ := b64.DecodeString(cookie)
 		f.Add(raw[:len(raw)-signatureSize])
@@ -147,7 +149,7 @@ func FuzzRequest(f *testing.F) {
 			}
 			return
 		}
-		if r.kind == kindCheck {
+		if !r.kind.hasTarget() {
 			return
 		}
 		if again, err := newRequest(r.network(), r.address()); err != nil || again.host != r.host || again.port != r.port {
@@ -158,16 +160,16 @@ func FuzzRequest(f *testing.F) {
 
 func FuzzFrames(f *testing.F) {
 	var wire bytes.Buffer
-	w := &frameWriter{w: &wire}
+	w := framesTo(&wire)
 	_, _ = w.Write([]byte("hello"))
 	_ = w.broken(ReasonFailed)
 	f.Add(wire.Bytes())
 	f.Add([]byte{0, 1, 0, 0, 'x', 0x40, 1, 0, 0, 0})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		if got, _ := io.ReadAll(&frameReader{r: bytes.NewReader(data)}); len(got) > len(data) {
+		if got, _ := io.ReadAll(framesFrom(bytes.NewReader(data))); len(got) > len(data) {
 			t.Error("more than there was")
 		}
-		r := &frameReader{r: bytes.NewReader(data)}
+		r := framesFrom(bytes.NewReader(data))
 		buf := make([]byte, 10)
 		for range len(data) + 1 {
 			if _, err := r.readDatagram(buf); err != nil {

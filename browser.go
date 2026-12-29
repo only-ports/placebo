@@ -8,9 +8,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"slices"
+	"strconv"
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/refraction-networking/utls/dicttls"
+	"golang.org/x/net/http2/hpack"
 )
 
 // Families of browsers that a client can look like. BrowserAuto uses one at a time
@@ -110,6 +112,48 @@ func reuseX25519(u *utls.UConn) {
 			}
 		}
 	}
+}
+
+// clientWindows are for what comes down. A browser reports what it has read as often as
+// this, but with these numbers a big transfer on a long way does not wait for the reports,
+// and one stalled video does not take all the room of the connection.
+var clientWindows = h2Windows{stream: 8 << 20, conn: 32 << 20, report: 3 << 20, reportConn: 15 << 19}
+
+// h2Way asks for streams the way a browser does.
+type h2Way struct {
+	*h2Conn
+	browser browser
+	name    string
+}
+
+func (w *h2Way) open(cookie string) (asked, error) {
+	s, err := w.h2Conn.open(w.browser.request(w.name, cookie))
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// request returns the headers of a request. Nobody but the server can read them, their
+// length is what matters.
+func (b Browser) request(host, cookie string) []hpack.HeaderField {
+	version := strconv.Itoa(b.Version)
+	h := func(name, value string) hpack.HeaderField { return hpack.HeaderField{Name: name, Value: value} }
+	cookies := hpack.HeaderField{Name: "cookie", Value: cookieName + "=" + cookie, Sensitive: true} // each is used once
+	if b.Family == BrowserFirefox {
+		return []hpack.HeaderField{h(":method", "POST"), h(":path", "/"), h(":authority", host), h(":scheme", "https"),
+			h("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:"+version+".0) Gecko/20100101 Firefox/"+version+".0"),
+			h("accept", "*/*"), h("accept-language", "en-US,en;q=0.5"), h("accept-encoding", "gzip, deflate, br, zstd"),
+			h("referer", "https://"+host+"/"), h("content-type", answerType), h("origin", "https://"+host), cookies,
+			h("sec-fetch-dest", "empty"), h("sec-fetch-mode", "cors"), h("sec-fetch-site", "same-origin"), h("priority", "u=4"), h("te", "trailers")}
+	}
+	return []hpack.HeaderField{h(":method", "POST"), h(":authority", host), h(":scheme", "https"), h(":path", "/"),
+		h("sec-ch-ua-platform", `"Windows"`),
+		h("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"+version+".0.0.0 Safari/537.36"),
+		h("sec-ch-ua", `"Google Chrome";v="`+version+`", "Chromium";v="`+version+`", "Not)A;Brand";v="24"`),
+		h("content-type", answerType), h("sec-ch-ua-mobile", "?0"), h("accept", "*/*"), h("origin", "https://"+host),
+		h("sec-fetch-site", "same-origin"), h("sec-fetch-mode", "cors"), h("sec-fetch-dest", "empty"), h("referer", "https://"+host+"/"),
+		h("accept-encoding", "gzip, deflate, br, zstd"), h("accept-language", "en-US,en;q=0.9"), cookies, h("priority", "u=1, i")}
 }
 
 // check finds out in advance whether the captured message can be used.

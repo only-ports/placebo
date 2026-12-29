@@ -113,7 +113,7 @@ func requestStart(version byte, key []byte) []byte {
 }
 
 func requestMessage(key []byte, kind byte, host string, port uint16, options ...option) []byte {
-	m := append(requestStart(1, key), kind)
+	m := append(requestStart(2, key), kind)
 	m = binary.BigEndian.AppendUint16(m, port)
 	m = append(m, byte(len(host)))
 	m = append(m, host...)
@@ -570,12 +570,12 @@ func TestDescribedRefusals(t *testing.T) {
 		code    byte
 		message []byte
 	}{
-		{"version 2", 1, append(requestStart(2, key), 0xff)},
+		{"version 3", 1, append(requestStart(3, key), 0xff)},
 		{"version 0", 1, append(requestStart(0, key), 0xff)},
-		{"unknown kind", 3, requestMessage(key, 4, "a.test", 1)},
+		{"unknown kind", 3, requestMessage(key, 5, "a.test", 1)},
 		{"required option", 3, requestMessage(key, kindTCP, "a.test", 1, option{128, nil})},
 		{"cut host", 4, requestMessage(key, kindTCP, "a.test", 1)[:15]},
-		{"nothing after the key id", 4, requestStart(1, key)},
+		{"nothing after the key id", 4, requestStart(2, key)},
 		{"cut option", 4, append(requestMessage(key, kindTCP, "a.test", 1), 1, 0)},
 		{"long option", 4, append(requestMessage(key, kindTCP, "a.test", 1), 100, 0, 2, 'x')},
 		{"no host", 4, requestMessage(key, kindTCP, "", 1)},
@@ -595,7 +595,7 @@ func TestDescribedRefusals(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
 		}
-		if answer.code != tc.code || answer.newest != 1 || answer.oldest != 1 {
+		if answer.code != tc.code || answer.newest != 2 || answer.oldest != 2 {
 			t.Errorf("%s: got %+v instead of code %d", tc.name, answer, tc.code)
 		}
 		if body, err := io.ReadAll(s.body); len(body) > 0 || err != nil {
@@ -612,7 +612,7 @@ func TestDescribedRefusals(t *testing.T) {
 	if answer.code != 2 || len(answer.details) < 8 || int64(binary.BigEndian.Uint64(answer.details)) != ended.Unix() {
 		t.Errorf("ended access: got %+v", answer)
 	}
-	if _, answer, err = old.open(timeout(t), requestStart(2, endedKey[:])); err != nil || answer.code != 1 {
+	if _, answer, err = old.open(timeout(t), requestStart(3, endedKey[:])); err != nil || answer.code != 1 {
 		t.Errorf("ended access with another version: got %+v, %v", answer, err)
 	}
 }
@@ -678,7 +678,7 @@ func TestDescribedStranger(t *testing.T) {
 	foreign := newKey()
 	other := server.connect(t)
 	copied, _ := sealRequest(server.key, other.binding, target)
-	short := base64.RawURLEncoding.EncodeToString(requestStart(1, server.key))
+	short := base64.RawURLEncoding.EncodeToString(requestStart(2, server.key))
 
 	cases := []struct {
 		name, protocol, method string
@@ -747,7 +747,7 @@ func TestDescribedControl(t *testing.T) {
 		"UDP": server.target(kindUDP, echoUDP(t)),
 	} {
 		s := c.mustOpen(t, message)
-		for _, content := range [][]byte{{controlNothing}, {controlNothing, 1, 2}, {2}, {255, 1, 2, 3}} {
+		for _, content := range [][]byte{{controlNothing}, {controlNothing, 1, 2}, {3}, {255, 1, 2, 3}} {
 			s.request.Write(appendFrame(nil, frameControl, content, 50))
 			s.mustEcho(t, name)
 		}
@@ -961,7 +961,7 @@ func TestVectorsRequests(t *testing.T) {
 		}
 	})
 	c := server.connectAs(t, v.Key.Bytes)
-	if id := requestStart(1, v.Key.Bytes)[1:]; !bytes.Equal(id, v.Key.ID) {
+	if id := requestStart(2, v.Key.Bytes)[1:]; !bytes.Equal(id, v.Key.ID) {
 		t.Errorf("key id %x", id)
 	}
 	for _, r := range v.Requests {

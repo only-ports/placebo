@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -14,8 +15,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 // Access lets the owner of a key in.
@@ -76,7 +75,8 @@ type Server struct {
 	mu       sync.Mutex
 	access   map[keyID]Access
 	visitors map[*visitor]bool
-	flows    map[string]int // open now, by Access.Name
+	flows    map[string]int       // open now, by Access.Name
+	named    map[streamName]*flow // those that can move
 }
 
 // NewServer checks the config.
@@ -98,7 +98,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		tuning = *cfg.Tuning
 	}
 	cfg.Tuning = &tuning
-	s := &Server{cfg: cfg, tls: cfg.TLS.Clone(), decoy: NewKey(), visitors: map[*visitor]bool{}, flows: map[string]int{}}
+	s := &Server{cfg: cfg, tls: cfg.TLS.Clone(), decoy: NewKey(), visitors: map[*visitor]bool{}, flows: map[string]int{}, named: map[streamName]*flow{}}
 	if err := s.SetAccess(cfg.Access); err != nil {
 		return nil, err
 	}
@@ -108,14 +108,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		s.tls.NextProtos = slices.Insert(s.tls.NextProtos, 0, p)
 	}
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 20 * time.Second, IdleTimeout: tuning.Idle,
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, visitorKey{}, c.(*tls.Conn).NetConn())
-		},
-		ErrorLog: log.New(io.Discard, "", 0)}
-	err := http2.ConfigureServer(s.http, &http2.Server{MaxConcurrentStreams: uint32(tuning.Streams), IdleTimeout: tuning.Idle,
-		MaxUploadBufferPerStream: 4 << 20, MaxUploadBufferPerConnection: 16 << 20})
-	return s, err
+		ErrorLog: log.New(io.Discard, "", 0), TLSConfig: s.tls, // it only looks for h2 there
+		HTTP2: &http.HTTP2Config{MaxConcurrentStreams: tuning.Streams,
+			MaxReceiveBufferPerStream: int(serverWindows.stream), MaxReceiveBufferPerConnection: int(serverWindows.conn)}}
+	return s, nil
 }
+
+// serverWindows are for what clients send up.
+var serverWindows = h2Windows{stream: 4 << 20, conn: 16 << 20, report: 1 << 20, reportConn: 4 << 20}
 
 func emptySite(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -136,11 +136,20 @@ func ListenTCP(ctx context.Context, address string) (net.Listener, error) {
 // Serve accepts connections before TLS until Close. It may be called for several
 // listeners at once and closes them in the end.
 func (s *Server) Serve(ln net.Listener) error {
-	return s.http.Serve(tls.NewListener(visitorListener{ln, s}, s.tls))
+	return s.http.Serve(visitorListener{ln, s})
 }
 
 // Close breaks all connections and makes Serve return http.ErrServerClosed.
-func (s *Server) Close() error { return s.http.Close() }
+func (s *Server) Close() error {
+	err := s.http.Close()
+	s.mu.Lock()
+	left := slices.Collect(maps.Keys(s.visitors))
+	s.mu.Unlock()
+	for _, v := range left {
+		v.Close()
+	}
+	return err
+}
 
 // SetAccess replaces the list of keys. Connections of those who are not in it any
 // more break at once, nobody else notices. An error means that nothing has changed.
@@ -175,19 +184,18 @@ func (s *Server) SetAccess(list []Access) error {
 
 // visitor is a connection. It belongs to nobody until it shows a known key.
 type visitor struct {
-	net.Conn
+	*batchConn
 	server  *Server
 	in, out atomic.Int64
 	once    sync.Once // for binding
 	binding []byte
+	state   tls.ConnectionState
 
 	// Guarded by Server.mu.
 	known bool
 	key   keyID
 	name  string
 }
-
-type visitorKey struct{}
 
 type visitorListener struct {
 	net.Listener
@@ -200,21 +208,21 @@ func (l visitorListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	tune(c)
-	v := &visitor{Conn: c, server: l.server}
+	v := &visitor{batchConn: &batchConn{Conn: c}, server: l.server}
 	l.server.mu.Lock()
 	l.server.visitors[v] = true
 	l.server.mu.Unlock()
-	return v, nil
+	return &front{Conn: tls.Server(v, l.server.tls), server: l.server, visitor: v}, nil
 }
 
 func (v *visitor) Read(p []byte) (int, error) {
-	n, err := v.Conn.Read(p)
+	n, err := v.batchConn.Read(p)
 	v.in.Add(int64(n))
 	return n, err
 }
 
 func (v *visitor) Write(p []byte) (int, error) {
-	n, err := v.Conn.Write(p)
+	n, err := v.batchConn.Write(p)
 	v.out.Add(int64(n))
 	return n, err
 }
@@ -268,39 +276,30 @@ func (s *Server) identify(v *visitor, sealed sealedRequest) (Access, bool) {
 	return a, still
 }
 
-// ServeHTTP is for the HTTP server inside. Use Serve.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	v, _ := r.Context().Value(visitorKey{}).(*visitor)
-	if v == nil || r.Method != http.MethodPost || r.ProtoMajor != 2 || r.TLS == nil || v.bind(r.TLS) == nil {
-		s.cfg.Site.ServeHTTP(w, r)
-		return
-	}
-	sealed, ok := readSealed(r)
-	if !ok {
-		s.cfg.Site.ServeHTTP(w, r)
-		return
-	}
-	access, ok := s.identify(v, sealed)
-	if !ok {
-		s.cfg.Site.ServeHTTP(w, r)
-		return
-	}
+// ServeHTTP is for the HTTP server inside. Use Serve. Whoever comes here is a stranger.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.cfg.Site.ServeHTTP(w, r) }
+
+// serve does what somebody with a key asks for. respond sends the headers of the answer.
+func (s *Server) serve(ctx context.Context, p pipe, access Access, binding []byte, sealed sealedRequest, respond func(cookie string, end bool) error) {
+	defer p.cancel()
 	answer := func(err error) bool {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Set-Cookie", cookieName+"="+sealAnswer(access.Key, v.binding, sealed.signature, err))
-		w.WriteHeader(http.StatusOK)
-		return err == nil && http.NewResponseController(w).Flush() == nil
+		return respond(cookieName+"="+sealAnswer(access.Key, binding, sealed.signature, err), err != nil) == nil && err == nil
 	}
 	req, err := s.admit(access, sealed)
 	if err != nil {
 		answer(err)
 		return
 	}
+	f := newFlow(p)
+	defer f.Close()
 	switch req.kind {
+	case kindGoOn:
+		s.goOn(p, access, req, answer)
+		return
 	case kindCheck:
 		if answer(nil) {
-			out := &frameWriter{w: w}
-			_, _ = io.CopyN(out, zeroBytes{}, int64(req.size))
+			_, _ = io.CopyN(&f.out, zeroBytes{}, int64(req.size))
+			_ = f.CloseWrite()
 		}
 		return
 	case kindUDP:
@@ -310,19 +309,90 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.leave(access.Name)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Tuning.Dial)
-	remote, err := s.cfg.Dial(ctx, access.Name, req.network(), req.address())
+	dctx, cancel := context.WithTimeout(ctx, s.cfg.Tuning.Dial)
+	remote, err := s.cfg.Dial(dctx, access.Name, req.network(), req.address())
 	cancel()
 	if err != nil {
 		answer(because(dialReason(err), err))
 		return
 	}
 	defer remote.Close()
-	// The client went away or its connection died.
-	defer context.AfterFunc(r.Context(), func() { abort(remote) })()
-	if answer(nil) {
-		s.carry(w, r, req, remote)
+	if req.kind == kindUDP {
+		if answer(nil) {
+			relayDatagrams(&f.out, &f.in, remote, s.cfg.Tuning.FlowIdle, func() { f.Close() })
+			_ = f.CloseWrite()
+		}
+		return
 	}
+	if name := (streamName{sealed.id, req.stream}); req.stream != (streamID{}) && s.call(name, f) {
+		defer s.uncall(name)
+	}
+	if answer(nil) {
+		carry(f, remote)
+	}
+}
+
+// streamName is what a stream is called by the owner of a key.
+type streamName struct {
+	key    keyID
+	stream streamID
+}
+
+// call makes a flow known by a name, unless that is taken.
+func (s *Server) call(name streamName, f *flow) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.named[name] != nil {
+		return false
+	}
+	s.named[name] = f
+	return true
+}
+
+func (s *Server) uncall(name streamName) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.named, name)
+}
+
+// goOn gives the pipe to a flow that is open already and waits until it is over.
+func (s *Server) goOn(p pipe, access Access, req request, answer func(error) bool) {
+	s.mu.Lock()
+	f := s.named[streamName{access.Key.id(), req.stream}]
+	s.mu.Unlock()
+	if f == nil {
+		answer(&Error{Reason: ReasonFailed})
+		return
+	}
+	if st, ok := p.(interface{ later() }); ok {
+		st.later()
+	}
+	if answer(nil) && f.goOn(p) {
+		<-f.done
+	}
+}
+
+// carry serves a TCP connection on the side of the server.
+func carry(f *flow, remote net.Conn) {
+	go func() {
+		if _, err := f.in.WriteTo(remote); err != nil {
+			abort(remote)
+			return
+		}
+		if half, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
+		}
+	}()
+	_, err := f.out.ReadFrom(remote)
+	var gone writeError
+	switch {
+	case errors.As(err, &gone):
+		abort(remote) // the client has left
+		return
+	case err != nil:
+		_ = f.out.broken(ReasonFailed) // must not look complete
+	}
+	_ = f.CloseWrite()
 }
 
 // admit reads a request that has a valid signature.
@@ -334,40 +404,6 @@ func (s *Server) admit(access Access, sealed sealedRequest) (request, error) {
 		return request{}, &Error{Reason: ReasonEnded, Ended: access.Until}
 	}
 	return sealed.open()
-}
-
-func (s *Server) carry(w http.ResponseWriter, r *http.Request, req request, remote net.Conn) {
-	rc := http.NewResponseController(w)
-	in, out := &frameReader{r: r.Body}, &frameWriter{w: w, flush: rc.Flush}
-	if req.kind == kindUDP {
-		relayDatagrams(out, in, remote, s.cfg.Tuning.FlowIdle, func() { _ = rc.SetWriteDeadline(time.Now()) })
-		return
-	}
-	go func() {
-		if _, err := io.Copy(remote, in); err != nil {
-			abort(remote)
-			return
-		}
-		if half, ok := remote.(interface{ CloseWrite() error }); ok {
-			_ = half.CloseWrite()
-		}
-	}()
-	buf := make([]byte, 2*maxFrameData)
-	for {
-		n, err := remote.Read(buf)
-		if n > 0 {
-			if _, err := out.Write(buf[:n]); err != nil {
-				abort(remote) // the client has gone
-				return
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				_ = out.broken(ReasonFailed) // must not look complete
-			}
-			return
-		}
-	}
 }
 
 // abort closes a connection so that the other side does not take a part of the data

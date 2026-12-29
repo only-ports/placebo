@@ -2,7 +2,6 @@ package placebo
 
 import (
 	"encoding/binary"
-	"io"
 	"net"
 )
 
@@ -59,7 +58,7 @@ func (g *greeting) Read(p []byte) (int, error) {
 }
 
 // sendEarly writes the handshake unless the server answers before it comes.
-func (g *greeting) sendEarly(w io.Writer, answered <-chan struct{}) bool {
+func (g *greeting) sendEarly(w *frameWriter, answered <-chan struct{}) bool {
 	if g == nil {
 		return false
 	}

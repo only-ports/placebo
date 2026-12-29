@@ -2,7 +2,6 @@ package placebo
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -155,40 +154,42 @@ func (p *pool) alive() []*carrier {
 	return slices.Clone(p.carriers)
 }
 
-// An extra connection that does not open must not take the working one along.
+// A connection for big transfers that does not open must not take the working one along.
 func TestFailedExtraKeepsDownload(t *testing.T) {
 	w := newWorld(t, nil)
 	w.pool.cfg.Addresses = w.pool.cfg.Addresses[:1]
-	w.download(t, endless(t))
+	if err := w.roundTrip(t, echoServer(t), 10); err != nil {
+		t.Fatal(err)
+	}
 	working := w.pool.alive()[0]
 	w.paths[0].shut.Store(true)
-	w.talk(t, echoUDP(t, 'a'))
+	w.download(t, endless(t))
+	w.wait(t, "another try", func() bool { return w.paths[0].conns.Load() >= 2 })
+	time.Sleep(100 * time.Millisecond)
 	before := working.conn.in.Load()
 	time.Sleep(300 * time.Millisecond)
 	if working.conn.in.Load()-before < 1<<20 {
 		t.Error("the download was cut")
 	}
-	if w.paths[0].conns.Load() < 2 {
-		t.Error("no extra connection was tried")
-	}
+	w.pool.mu.Lock()
+	defer w.pool.mu.Unlock()
 	if left := time.Until(w.pool.avoid[w.pool.cfg.Addresses[0]]); left > time.Second {
 		t.Error("a port that works is avoided for", left)
 	}
 }
 
-// A dead connection must not take along the healthy one on the same address.
+// A dead connection must not take along the healthy ones on the same address.
 func TestOneDeadConnection(t *testing.T) {
 	w := newWorld(t, nil)
-	d := w.download(t, endless(t))
-	dead := &carrier{addr: w.cl.Addresses[0], browser: w.pool.browser().Family}
-	healthy := w.pool.alive()[0]
-	if w.pool.markBad(dead.addr) {
+	w.download(t, endless(t))
+	time.Sleep(50 * time.Millisecond)
+	if w.pool.markBad(w.cl.Addresses[0]) {
 		t.Error("a port that is being heard counts as frozen")
 	}
-	if got := w.pool.alive(); len(got) != 1 || got[0] != healthy {
-		t.Error("the healthy connection was closed")
+	time.Sleep(500 * time.Millisecond) // the quiet one has answered meanwhile
+	if got := w.pool.alive(); len(got) != 2 {
+		t.Errorf("%d connections of 2 are left", len(got))
 	}
-	d.Close()
 }
 
 // A quiet connection to an address that failed stays if it answers.
@@ -243,8 +244,8 @@ func TestSleep(t *testing.T) {
 		tm.Silence, tm.Ping = time.Second, time.Second
 	})
 	echo := echoServer(t)
-	for range 2 {
-		if err := w.pool.connect(); err != nil {
+	for _, bulk := range []bool{false, true} {
+		if err := w.pool.connect(bulk); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -286,38 +287,9 @@ func TestBrokenHelloChangesBrowser(t *testing.T) {
 		}
 	}()
 	w.pool.cfg.Addresses = []string{ln.Addr().String()}
-	_ = w.pool.connect()
+	_ = w.pool.connect(false)
 	if got := w.pool.browser().Family; got != builtinBrowsers[1].Family {
 		t.Error("stuck with", got)
-	}
-}
-
-func TestCallStaysTogether(t *testing.T) {
-	w := newWorld(t, nil)
-	for range 2 {
-		if err := w.pool.connect(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	echo := echoUDP(t, 'a')
-	w.talk(t, echo)
-	w.talk(t, echo)
-	if got := w.pool.kinds(); !slices.Equal(got, []string{"", "uu"}) {
-		t.Errorf("%q", got)
-	}
-	w.download(t, endless(t))
-	if got := w.pool.kinds(); !slices.Equal(got, []string{"D", "uu"}) {
-		t.Errorf("%q", got)
-	}
-}
-
-// Spacing is for spare connections, not for a call that would share with a download.
-func TestCallDoesNotWaitForSpacing(t *testing.T) {
-	w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Spacing = time.Minute })
-	w.download(t, endless(t))
-	w.talk(t, echoUDP(t, 'a'))
-	if got := w.pool.kinds(); !slices.Equal(got, []string{"D", "u"}) {
-		t.Errorf("%q", got)
 	}
 }
 
@@ -417,7 +389,7 @@ func TestLateAddressIsNotBlamed(t *testing.T) {
 	w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Hurry = 100 * time.Millisecond })
 	w.paths[0].lag.Store(250)
 	w.paths[1].lag.Store(900)
-	if err := w.pool.connect(); err != nil {
+	if err := w.pool.connect(false); err != nil {
 		t.Fatal(err)
 	}
 	if c := w.pool.alive()[0]; c.addr != w.cl.Addresses[0] || w.paths[1].conns.Load() == 0 {
@@ -428,33 +400,26 @@ func TestLateAddressIsNotBlamed(t *testing.T) {
 	}
 }
 
-// A failed extra connection changes nothing while the first one works, and the
+// When the connection for big transfers does not open, they stay where they are, and the
 // tries become rare.
 func TestExtraFailures(t *testing.T) {
 	w := newWorld(t, func(_ *ServerConfig, c *ClientConfig, tm *ClientTuning) {
 		c.Browser = BrowserAuto
-		tm.Spacing, tm.Busy = 50*time.Millisecond, 1
+		tm.Spacing, tm.Heavy = 50*time.Millisecond, 1
 	})
-	if err := w.pool.connect(); err != nil {
+	if err := w.pool.connect(false); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range w.paths {
 		r.shut.Store(true)
 	}
 	echo := echoServer(t)
-	hold, err := w.dial(t.Context(), echo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hold.Close()
 	for start := time.Now(); time.Since(start) < 1600*time.Millisecond; time.Sleep(10 * time.Millisecond) {
-		s, err := w.dial(t.Context(), echo)
-		if err != nil {
+		if err := w.roundTrip(t, echo, 1000); err != nil {
 			t.Fatal(err)
 		}
-		s.Close()
 	}
-	if n := w.paths[1].conns.Load(); n < 2 || n > 6 { // 50, 100, 200 ... ms instead of 30 tries
+	if n := w.paths[1].conns.Load(); n < 2 || n > 6 { // 50, 100, 200 ... ms instead of 100 tries
 		t.Errorf("%d tries of an extra connection", n)
 	}
 	if w.happened(BrowserChanged) {
@@ -501,7 +466,7 @@ func endless(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// download reads until it is stopped and returns once it counts as one.
+// download reads until it is stopped and returns once it has moved to a connection of its own.
 func (w *world) download(t *testing.T, target string) *stream {
 	t.Helper()
 	s, err := w.dial(t.Context(), target)
@@ -509,14 +474,22 @@ func (w *world) download(t *testing.T, target string) *stream {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	started := make(chan struct{})
-	go func() {
-		_, _ = io.CopyN(io.Discard, s.in, 4<<20)
-		close(started)
-		_, _ = io.Copy(io.Discard, s.in)
-	}()
-	<-started
+	go func() { _, _ = s.in.WriteTo(io.Discard) }()
+	w.wait(t, "the transfer to move", func() bool {
+		s.flow.mu.Lock()
+		defer s.flow.mu.Unlock()
+		return len(s.pipes) > 1 || w.cl.Connections < 2 || w.paths[0].shut.Load()
+	})
 	return s
+}
+
+func (w *world) wait(t *testing.T, what string, ready func() bool) {
+	t.Helper()
+	for start := time.Now(); !ready(); time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("waited too long for", what)
+		}
+	}
 }
 
 func (w *world) talk(t *testing.T, echo string) {
@@ -537,7 +510,7 @@ func (w *world) talk(t *testing.T, echo string) {
 	}()
 }
 
-// kinds lists what each connection carries.
+// kinds lists what each connection carries, the one for big transfers with a star.
 func (p *pool) kinds() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -545,79 +518,76 @@ func (p *pool) kinds() []string {
 	for _, c := range p.carriers {
 		kind := ""
 		for m := range c.streams {
-			switch run := m.current(p.t.Pause); {
-			case m.udp:
+			if m.udp {
 				kind += "u"
-			case run >= p.t.Heavy:
-				kind += "D"
-			default:
+			} else {
 				kind += "t"
 			}
 		}
-		out = append(out, string(slices.Sorted(slices.Values([]byte(kind)))))
+		if kind = string(slices.Sorted(slices.Values([]byte(kind)))); c.bulk {
+			kind = "*" + kind
+		}
+		out = append(out, kind)
 	}
 	slices.Sort(out)
 	return out
 }
 
-func TestCallsAndDownloadsApart(t *testing.T) {
-	t.Run("a call during a download", func(t *testing.T) {
+func TestBigTransfersMove(t *testing.T) {
+	t.Run("away from a call", func(t *testing.T) {
 		w := newWorld(t, nil)
+		w.talk(t, echoUDP(t, 'a'))
+		w.download(t, endless(t))
 		w.download(t, endless(t))
 		w.talk(t, echoUDP(t, 'a'))
-		w.talk(t, echoUDP(t, 'a'))
-		if got := w.pool.kinds(); !slices.Equal(got, []string{"D", "uu"}) {
+		if got := w.pool.kinds(); !slices.Equal(got, []string{"*tt", "ttuu"}) {
 			t.Errorf("%q", got)
 		}
 	})
-	t.Run("a download during a call", func(t *testing.T) {
-		w := newWorld(t, nil)
-		w.talk(t, echoUDP(t, 'a'))
-		time.Sleep(200 * time.Millisecond) // it takes some sound to be a call
-		w.download(t, endless(t))
-		w.download(t, endless(t))
-		if got := w.pool.kinds(); !slices.Equal(got, []string{"DD", "u"}) {
-			t.Errorf("%q", got)
-		}
-	})
-	t.Run("pages during a download", func(t *testing.T) {
-		w := newWorld(t, nil)
-		d := w.download(t, endless(t))
-		echo := echoServer(t)
-		if err := w.roundTrip(t, echo, 10); err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; len(w.pool.kinds()) < 2; i++ {
-			if i == 100 {
-				t.Fatal("no second connection")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		quiet := func() string {
-			s, err := w.dial(t.Context(), echo)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			return fmt.Sprint(w.pool.kinds())
-		}
-		if got := quiet(); got != "[D t]" {
-			t.Error(got)
-		}
-		// Once the download is over, one connection is enough for new streams.
-		d.Close()
-		time.Sleep(50 * time.Millisecond)
-		if got := quiet(); got != "[ t]" {
-			t.Error(got)
-		}
-	})
-	t.Run("no more connections than allowed", func(t *testing.T) {
+	t.Run("not when only one connection is allowed", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, c *ClientConfig, _ *ClientTuning) { c.Connections = 1 })
 		w.download(t, endless(t))
-		start := time.Now()
-		w.talk(t, echoUDP(t, 'a'))
-		if got := w.pool.kinds(); !slices.Equal(got, []string{"Du"}) || time.Since(start) > 500*time.Millisecond {
-			t.Errorf("%q after %v", got, time.Since(start))
+		time.Sleep(300 * time.Millisecond)
+		if got := w.pool.kinds(); !slices.Equal(got, []string{"t"}) {
+			t.Errorf("%q", got)
+		}
+	})
+	t.Run("without losing a byte", func(t *testing.T) {
+		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Heavy = 100 << 10 })
+		echo := echoServer(t)
+		var all sync.WaitGroup
+		for i := range 20 {
+			all.Go(func() {
+				if err := w.roundTrip(t, echo, 3<<20+i); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		all.Wait()
+		if n := w.paths[0].conns.Load(); n != 2 {
+			t.Errorf("%d connections", n)
+		}
+	})
+	t.Run("and live on without the first connection", func(t *testing.T) {
+		w := newWorld(t, nil)
+		s := w.download(t, endless(t))
+		w.pool.mu.Lock()
+		var first *carrier
+		for _, c := range w.pool.carriers {
+			if !c.bulk {
+				first = c
+			}
+		}
+		w.pool.mu.Unlock()
+		time.Sleep(200 * time.Millisecond)
+		w.pool.drop(first)
+		before := s.meter.last.Load()
+		time.Sleep(200 * time.Millisecond)
+		if s.meter.last.Load() == before {
+			t.Error("the download ended")
+		}
+		if err := w.roundTrip(t, echoServer(t), 10); err != nil {
+			t.Error(err)
 		}
 	})
 }

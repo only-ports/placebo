@@ -96,7 +96,7 @@ func (c *conn) finish(wait time.Duration) {
 		}
 	}
 	if c.readErr == nil {
-		_, _ = io.CopyN(io.Discard, c.s.in, closeDiscard)
+		_, _ = io.CopyN(io.Discard, &c.s.in, closeDiscard)
 	}
 }
 
@@ -190,7 +190,7 @@ func (c *conn) Write(p []byte) (int, error) {
 	go func() {
 		select {
 		case <-late:
-			c.s.up.CloseWithError(os.ErrDeadlineExceeded)
+			c.s.Close()
 		case <-done:
 		}
 	}()

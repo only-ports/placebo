@@ -17,47 +17,47 @@
   "requests": [
     {
       "name": "TCP to a name",
-      "version": 1,
+      "version": 2,
       "kind": 1,
       "port": 443,
       "host": "example.com",
       "options": [],
-      "message": "010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d",
-      "signature": "a94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94",
-      "cookie": "AQpMChX6XhDvAQG7C2V4YW1wbGUuY29tqU8lHcmDrqdOKIjsYYJNsPl4864bZRSeaJIyayH4_pQ",
+      "message": "020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d",
+      "signature": "80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52",
+      "cookie": "AgpMChX6XhDvAQG7C2V4YW1wbGUuY29tgNX7exHjOIAn5tpcvGlPs65XWIIgrezBPFCT_sU9u1I",
       "code": 0
     },
     {
       "name": "TCP to an IPv4 address",
-      "version": 1,
+      "version": 2,
       "kind": 1,
       "port": 80,
       "host": "192.0.2.1",
       "options": [],
-      "message": "010a4c0a15fa5e10ef010050093139322e302e322e31",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef010050093139322e302e322e31",
-      "signature": "672323f19fa25181a42720c5e4b62cadd24437d36443840046ce3f03c58d1cdb",
-      "cookie": "AQpMChX6XhDvAQBQCTE5Mi4wLjIuMWcjI_GfolGBpCcgxeS2LK3SRDfTZEOEAEbOPwPFjRzb",
+      "message": "020a4c0a15fa5e10ef010050093139322e302e322e31",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef010050093139322e302e322e31",
+      "signature": "2dba6087da7dd941104ad0b05154087db14189ed9e89c312d67242f8367b7ca2",
+      "cookie": "AgpMChX6XhDvAQBQCTE5Mi4wLjIuMS26YIfafdlBEErQsFFUCH2xQYntnonDEtZyQvg2e3yi",
       "code": 0
     },
     {
       "name": "UDP to an IPv6 address",
-      "version": 1,
+      "version": 2,
       "kind": 2,
       "port": 53,
       "host": "2001:db8::1",
       "options": [],
-      "message": "010a4c0a15fa5e10ef0200350b323030313a6462383a3a31",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0200350b323030313a6462383a3a31",
-      "signature": "d462eaac1f9561a9311e08744aa0bf3908e008eb1deb4e5bbb4f1b715fb0f7e5",
-      "cookie": "AQpMChX6XhDvAgA1CzIwMDE6ZGI4Ojox1GLqrB-VYakxHgh0SqC_OQjgCOsd605bu08bcV-w9-U",
+      "message": "020a4c0a15fa5e10ef0200350b323030313a6462383a3a31",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0200350b323030313a6462383a3a31",
+      "signature": "652bd2220f2b872828a65a8a3b89db3348c8eeceeab4aba1b20f7ff50f43f733",
+      "cookie": "AgpMChX6XhDvAgA1CzIwMDE6ZGI4OjoxZSvSIg8rhygoplqKO4nbM0jI7s7qtKuhsg9_9Q9D9zM",
       "code": 0
     },
     {
       "name": "check",
       "note": "the answer carries 100000 zero bytes",
-      "version": 1,
+      "version": 2,
       "kind": 3,
       "port": 0,
       "host": "",
@@ -67,15 +67,15 @@
           "value": "000186a0"
         }
       ],
-      "message": "010a4c0a15fa5e10ef03000000010004000186a0",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef03000000010004000186a0",
-      "signature": "53eac1efa2ee19d45c7a37887d8e94415c46e802e99c7c193f01051a5465e8d0",
-      "cookie": "AQpMChX6XhDvAwAAAAEABAABhqBT6sHvou4Z1Fx6N4h9jpRBXEboAumcfBk_AQUaVGXo0A",
+      "message": "020a4c0a15fa5e10ef03000000010004000186a0",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef03000000010004000186a0",
+      "signature": "1dfd749dc96a17a35c15578313c7c9d57054b6f640cd81b3810f4179a46bbb41",
+      "cookie": "AgpMChX6XhDvAwAAAAEABAABhqAd_XSdyWoXo1wVV4MTx8nVcFS29kDNgbOBD0F5pGu7QQ",
       "code": 0
     },
     {
       "name": "unknown option that may be skipped",
-      "version": 1,
+      "version": 2,
       "kind": 1,
       "port": 443,
       "host": "example.com",
@@ -85,15 +85,15 @@
           "value": "616263"
         }
       ],
-      "message": "010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d7f0003616263",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d7f0003616263",
-      "signature": "20ba970d0a9cc7596b955df0f826729db384b3e426d948d61532e33b3d674668",
-      "cookie": "AQpMChX6XhDvAQG7C2V4YW1wbGUuY29tfwADYWJjILqXDQqcx1lrlV3w-CZynbOEs-Qm2UjWFTLjOz1nRmg",
+      "message": "020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d7f0003616263",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d7f0003616263",
+      "signature": "3adc7cfddfa0be3798c630036ce4e6b6bb6af1a85290c72e10333093a4d30417",
+      "cookie": "AgpMChX6XhDvAQG7C2V4YW1wbGUuY29tfwADYWJjOtx8_d-gvjeYxjADbOTmtrtq8ahSkMcuEDMwk6TTBBc",
       "code": 0
     },
     {
       "name": "unknown option that is required",
-      "version": 1,
+      "version": 2,
       "kind": 1,
       "port": 443,
       "host": "example.com",
@@ -103,38 +103,38 @@
           "value": "616263"
         }
       ],
-      "message": "010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d800003616263",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d800003616263",
-      "signature": "5037b184e0f3ce58e528b21953bef0042fa7de75bfaa4c2cc8a6dd8b859b3bf1",
-      "cookie": "AQpMChX6XhDvAQG7C2V4YW1wbGUuY29tgAADYWJjUDexhODzzljlKLIZU77wBC-n3nW_qkwsyKbdi4WbO_E",
+      "message": "020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d800003616263",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d800003616263",
+      "signature": "6a5cbc8f0d7c3d580849b1a89a03fbf38ebf8035fa6da666b00a87bc1bda475a",
+      "cookie": "AgpMChX6XhDvAQG7C2V4YW1wbGUuY29tgAADYWJjaly8jw18PVgISbGomgP7846_gDX6baZmsAqHvBvaR1o",
       "code": 3
     },
     {
       "name": "unsupported version",
       "note": "only the version, the key id and the signature have a known place in another version",
-      "version": 2,
-      "message": "020a4c0a15fa5e10efffff",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10efffff",
-      "signature": "b1f623a42a552e2eb8d7a6d8a2fd8c3549153b5f71d5210c7c1107d291674765",
-      "cookie": "AgpMChX6XhDv__-x9iOkKlUuLrjXptii_Yw1SRU7X3HVIQx8EQfSkWdHZQ",
+      "version": 3,
+      "message": "030a4c0a15fa5e10efffff",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f030a4c0a15fa5e10efffff",
+      "signature": "43fd0ee2ffd3cf724906a2f794caf80666e42d3ac42347704547860f07710e77",
+      "cookie": "AwpMChX6XhDv__9D_Q7i_9PPckkGoveUyvgGZuQtOsQjR3BFR4YPB3EOdw",
       "code": 1
     },
     {
       "name": "malformed: the host is cut",
       "note": "the length of the host is 11, but only 4 bytes follow",
-      "version": 1,
+      "version": 2,
       "kind": 1,
       "port": 443,
-      "message": "010a4c0a15fa5e10ef0101bb0b6578616d",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0101bb0b6578616d",
-      "signature": "bd626a70a783a283a33b13ce892d97207701582d17f111ff6f6c639eeac5c572",
-      "cookie": "AQpMChX6XhDvAQG7C2V4YW29Ympwp4Oig6M7E86JLZcgdwFYLRfxEf9vbGOe6sXFcg",
+      "message": "020a4c0a15fa5e10ef0101bb0b6578616d",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0101bb0b6578616d",
+      "signature": "a89ef9a8dd6e498ad01806ae992abbb7fddee78a1e68fb678fcd34f40cd270e0",
+      "cookie": "AgpMChX6XhDvAQG7C2V4YW2onvmo3W5JitAYBq6ZKru3_d7nih5o-2ePzTT0DNJw4A",
       "code": 4
     },
     {
       "name": "malformed: wrong option of a check",
       "note": "2 bytes instead of 4",
-      "version": 1,
+      "version": 2,
       "kind": 3,
       "port": 0,
       "host": "",
@@ -144,10 +144,10 @@
           "value": "03e8"
         }
       ],
-      "message": "010a4c0a15fa5e10ef0300000001000203e8",
-      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f010a4c0a15fa5e10ef0300000001000203e8",
-      "signature": "e6bea3ad0e7de47b96679d258e24fc8ed51beded75963e6bb896589928d8d90c",
-      "cookie": "AQpMChX6XhDvAwAAAAEAAgPo5r6jrQ595HuWZ50ljiT8jtUb7e11lj5ruJZYmSjY2Qw",
+      "message": "020a4c0a15fa5e10ef0300000001000203e8",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0300000001000203e8",
+      "signature": "d01dec8852638166f1ef2f044afc61ecf2bc9296a9d3224013bec68258b2b872",
+      "cookie": "AgpMChX6XhDvAwAAAAEAAgPo0B3siFJjgWbx7y8ESvxh7PK8kpap0yJAE77GgliyuHI",
       "code": 4
     }
   ],
@@ -160,9 +160,9 @@
       "code": 0,
       "details": "",
       "message": "010100",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94010100",
-      "signature": "986556c45d9ec99a726ac39ef47ff0b29dd5309403c28d2047d4ca46a33066ad",
-      "cookie": "AQEAmGVWxF2eyZpyasOe9H_wsp3VMJQDwo0gR9TKRqMwZq0",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010100",
+      "signature": "f8e42f54d2285726db6815903f985c4182839cea28c02fe1dae8e572a5cbb619",
+      "cookie": "AQEA-OQvVNIoVybbaBWQP5hcQYKDnOoowC_h2ujlcqXLthk",
       "valid": true
     },
     {
@@ -173,9 +173,9 @@
       "code": 1,
       "details": "",
       "message": "050301",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94050301",
-      "signature": "7acc5456c765e88e45b9303e8444bd5ba9b6ab941c902f1217677d88b2dac6fc",
-      "cookie": "BQMBesxUVsdl6I5FuTA-hES9W6m2q5QckC8SF2d9iLLaxvw",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52050301",
+      "signature": "fc6980a8e982d88d5cb8c42f76af4196a0b5adf87bb59785c3c35e289da8faf4",
+      "cookie": "BQMB_GmAqOmC2I1cuMQvdq9BlqC1rfh7tZeFw8NeKJ2o-vQ",
       "valid": true
     },
     {
@@ -187,9 +187,9 @@
       "details": "000000006955b900",
       "ended": 1767225600,
       "message": "010102000000006955b900",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94010102000000006955b900",
-      "signature": "514428234288e8c013ad71ac8adda730eb72367c23ca7da4795b9a5ba72dc442",
-      "cookie": "AQECAAAAAGlVuQBRRCgjQojowBOtcayK3acw63I2fCPKfaR5W5pbpy3EQg",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010102000000006955b900",
+      "signature": "1159bc81a2da699f536e3d6090308ac549b7b865d13c80b390d248ef513920b9",
+      "cookie": "AQECAAAAAGlVuQARWbyBotppn1NuPWCQMIrFSbe4ZdE8gLOQ0kjvUTkguQ",
       "valid": true
     },
     {
@@ -200,9 +200,9 @@
       "code": 7,
       "details": "",
       "message": "010107",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94010107",
-      "signature": "0e55b675021f1e3f44e926af1a036e7d62880dfac9e623ca2b141c964be36dc9",
-      "cookie": "AQEHDlW2dQIfHj9E6SavGgNufWKIDfrJ5iPKKxQclkvjbck",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010107",
+      "signature": "8f5851b5a0b682bde1797b08cf208b6ddd1bd8edf96093af528e9ef5546ba4d0",
+      "cookie": "AQEHj1hRtaC2gr3heXsIzyCLbd0b2O35YJOvUo6e9VRrpNA",
       "valid": true
     },
     {
@@ -214,9 +214,9 @@
       "details": "",
       "note": "a refusal like any other",
       "message": "0101c8",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe940101c8",
-      "signature": "1df90d32d0a530209c2cf6e058138358f9a2c87ff1f716d4de8a659417bac0fd",
-      "cookie": "AQHIHfkNMtClMCCcLPbgWBODWPmiyH_x9xbU3opllBe6wP0",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb520101c8",
+      "signature": "1fcf573315d38d449eea32646dd9eb42ec45cfe14fb7113446e50426a6adfdd0",
+      "cookie": "AQHIH89XMxXTjUSe6jJkbdnrQuxFz-FPtxE0RuUEJqat_dA",
       "valid": true
     },
     {
@@ -228,9 +228,9 @@
       "details": "010203",
       "note": "the extra bytes are ignored",
       "message": "010100010203",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94010100010203",
-      "signature": "60e673a5c70ea78f384d987fa4e3133fead9451c841ff25dff0285fea9227edd",
-      "cookie": "AQEAAQIDYOZzpccOp484TZh_pOMTP-rZRRyEH_Jd_wKF_qkift0",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010100010203",
+      "signature": "f38a66b44e3a187b5dc7878c44cfda3047a8927a1a80964794c30d3d8493ab02",
+      "cookie": "AQEAAQID84pmtE46GHtdx4eMRM_aMEeoknoagJZHlMMNPYSTqwI",
       "valid": true
     },
     {
@@ -243,9 +243,9 @@
       "ended": 1767225600,
       "note": "the extra bytes are ignored",
       "message": "010102000000006955b900010203",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa94f251dc983aea74e2888ec61824db0f978f3ae1b65149e6892326b21f8fe94010102000000006955b900010203",
-      "signature": "52c5d78821a5e24eceab593ae916b3b88ab5114d66d05123eb1ead9a673252f0",
-      "cookie": "AQECAAAAAGlVuQABAgNSxdeIIaXiTs6rWTrpFrO4irURTWbQUSPrHq2aZzJS8A",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010102000000006955b900010203",
+      "signature": "6867694a8f85a4b47240d71f320e652c28ec59b0df841478272bbd2e508f9b6f",
+      "cookie": "AQECAAAAAGlVuQABAgNoZ2lKj4WktHJA1x8yDmUsKOxZsN-EFHgnK70uUI-bbw",
       "valid": true
     },
     {
@@ -257,9 +257,9 @@
       "details": "",
       "note": "signed for the request \"check\", so it must not be used",
       "message": "010100",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f53eac1efa2ee19d45c7a37887d8e94415c46e802e99c7c193f01051a5465e8d0010100",
-      "signature": "91f28a429e586f89fd358f1199d9a5865aab6f092e004cb5abf01ad4a17aecb9",
-      "cookie": "AQEAkfKKQp5Yb4n9NY8RmdmlhlqrbwkuAEy1q_Aa1KF67Lk",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f1dfd749dc96a17a35c15578313c7c9d57054b6f640cd81b3810f4179a46bbb41010100",
+      "signature": "63e355407ffb6b5e3bf11a82ee3ff9fa62daec541a3d0e964a45e70a92ae650f",
+      "cookie": "AQEAY-NVQH_7a1478RqC7j_5-mLa7FQaPQ6WSkXnCpKuZQ8",
       "valid": false
     }
   ],

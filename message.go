@@ -10,12 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http2/hpack"
 )
 
 // Versions of the protocol that this package speaks, see docs/protocol.md.
 const (
-	newestVersion = 1
-	oldestVersion = 1
+	newestVersion = 2
+	oldestVersion = 2
 )
 
 const (
@@ -32,10 +34,12 @@ const (
 	kindTCP   kind = 1
 	kindUDP   kind = 2
 	kindCheck kind = 3
+	kindGoOn  kind = 4 // a stream that is open already moves here
 )
 
 const (
 	optionSize     = 1
+	optionStream   = 2   // the name of a stream, which it can be moved by
 	optionRequired = 128 // options from here on can not be skipped
 )
 
@@ -46,7 +50,14 @@ type request struct {
 	host    string // a name or an address, empty for a check
 	port    uint16
 	size    uint32 // of the answer to a check
+	stream  streamID
 }
+
+// streamID is what a client calls a stream: random bytes. With them it can ask to go on
+// with the stream in another connection.
+type streamID [16]byte
+
+func (k kind) hasTarget() bool { return k == kindTCP || k == kindUDP }
 
 // newRequest reads an address the way net.Dial does.
 func newRequest(network, address string) (request, error) {
@@ -117,6 +128,10 @@ func (r request) seal(key Key, binding []byte) (cookie string, signature []byte)
 		b = append(b, optionSize, 0, 4)
 		b = binary.BigEndian.AppendUint32(b, r.size)
 	}
+	if r.stream != (streamID{}) {
+		b = append(b, optionStream, 0, byte(len(r.stream)))
+		b = append(b, r.stream[:]...)
+	}
 	signature = key.sign([]byte("placebo request"), binding, b)
 	return b64.EncodeToString(append(b, signature...)), signature
 }
@@ -128,13 +143,26 @@ type sealedRequest struct {
 	signature []byte
 }
 
-// readSealed finds the request in the cookies of a visitor.
-func readSealed(r *http.Request) (sealedRequest, bool) {
-	c, err := r.Cookie(cookieName)
-	if err != nil {
+// sealedIn finds the request in the headers of a visitor.
+func sealedIn(fields []hpack.HeaderField) (sealedRequest, bool) {
+	post, value := false, ""
+	for _, f := range fields {
+		switch f.Name {
+		case ":method":
+			post = f.Value == http.MethodPost
+		case "cookie":
+			cookies, _ := http.ParseCookie(f.Value)
+			for _, c := range cookies {
+				if c.Name == cookieName && value == "" {
+					value = c.Value
+				}
+			}
+		}
+	}
+	if !post {
 		return sealedRequest{}, false
 	}
-	raw, err := b64.DecodeString(c.Value)
+	raw, err := b64.DecodeString(value)
 	if err != nil || len(raw) < requestHead+signatureSize {
 		return sealedRequest{}, false
 	}
@@ -159,7 +187,7 @@ func (s sealedRequest) open() (request, error) {
 		return r, because(ReasonMalformed, errMalformed)
 	}
 	r.kind, r.port = kind(b[0]), binary.BigEndian.Uint16(b[1:])
-	if r.kind < kindTCP || r.kind > kindCheck {
+	if r.kind < kindTCP || r.kind > kindGoOn {
 		return r, because(ReasonUnsupported, errors.New("unknown kind of request"))
 	}
 	size := int(b[3])
@@ -167,7 +195,7 @@ func (s sealedRequest) open() (request, error) {
 		return r, because(ReasonMalformed, errMalformed)
 	}
 	r.host, b = string(b[:size]), b[size:]
-	if check := r.kind == kindCheck; check != (r.host == "") || check != (r.port == 0) || !check && !validHost(r.host) {
+	if aimed := r.kind.hasTarget(); aimed == (r.host == "") || aimed == (r.port == 0) || aimed && !validHost(r.host) {
 		return r, because(ReasonMalformed, errMalformed)
 	}
 	for len(b) > 0 {
@@ -188,9 +216,17 @@ func (s sealedRequest) open() (request, error) {
 			if r.size = binary.BigEndian.Uint32(value); r.size > maxCheck {
 				return r, because(ReasonMalformed, errMalformed)
 			}
+		case number == optionStream && (r.kind == kindGoOn || r.kind == kindTCP):
+			if size != len(r.stream) {
+				return r, because(ReasonMalformed, errMalformed)
+			}
+			r.stream = streamID(value)
 		case number >= optionRequired:
 			return r, because(ReasonUnsupported, errors.New("unknown option"))
 		}
+	}
+	if r.kind == kindGoOn && r.stream == (streamID{}) {
+		return r, because(ReasonMalformed, errMalformed)
 	}
 	return r, nil
 }
@@ -216,12 +252,17 @@ func sealAnswer(key Key, binding, requestSignature []byte, err error) string {
 	return b64.EncodeToString(append(b, key.sign([]byte("placebo answer"), binding, requestSignature, b)...))
 }
 
+// answerType is what the answers say they are.
+const answerType = "application/octet-stream"
+
 // checkAnswer returns nil if the server knows the key and has connected the target.
-func checkAnswer(r *http.Response, key Key, binding, requestSignature []byte) error {
+func checkAnswer(fields []hpack.HeaderField, key Key, binding, requestSignature []byte) error {
 	var raw []byte
-	for _, c := range r.Cookies() {
-		if c.Name == cookieName {
-			raw, _ = b64.DecodeString(c.Value)
+	for _, f := range fields {
+		if f.Name == "set-cookie" {
+			if c, err := http.ParseSetCookie(f.Value); err == nil && c.Name == cookieName {
+				raw, _ = b64.DecodeString(c.Value)
+			}
 		}
 	}
 	cut := len(raw) - signatureSize

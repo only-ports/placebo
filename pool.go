@@ -6,80 +6,55 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
-// callFrom is how many datagrams sent without a pause make a call out of a UDP
-// flow: a fraction of a second of sound, but not a question to a time server.
-const callFrom = 10
-
-// meter measures the current run of a stream, what it moved without a pause: bytes
-// of a TCP connection, datagrams sent by a UDP flow.
+// meter measures the current run of a stream: what it moved without a pause, in bytes.
 type meter struct {
 	udp       bool
 	run, last atomic.Int64
 }
 
-func (m *meter) add(n int, sent bool, pause time.Duration) {
+func (m *meter) add(n int, pause time.Duration) {
 	now := time.Now().UnixNano()
 	if now-m.last.Swap(now) > int64(pause) {
 		m.run.Store(0)
 	}
-	switch {
-	case !m.udp:
-		m.run.Add(int64(n))
-	case sent:
-		m.run.Add(1)
-	}
+	m.run.Add(int64(n))
 }
 
-func (m *meter) current(pause time.Duration) int64 {
-	if time.Now().UnixNano()-m.last.Load() > int64(pause) {
-		return 0
-	}
-	return m.run.Load()
+// way is a connection that takes requests.
+type way interface {
+	open(cookie string) (asked, error)
+	canOpen() bool
+	over() bool // it has ended or is about to
+	ping(context.Context) error
+	Close() error
 }
 
-type meteredReader struct {
-	io.Reader
-	count func(int)
-}
-
-func (r meteredReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	r.count(n)
-	return n, err
-}
-
-type meteredWriter struct {
-	io.Writer
-	count func(int)
-}
-
-func (w meteredWriter) Write(p []byte) (int, error) {
-	n, err := w.Writer.Write(p)
-	w.count(n)
-	return n, err
+// asked is a request on its way.
+type asked interface {
+	pipe
+	wait(context.Context) ([]hpack.HeaderField, error) // for the headers of the answer
+	later()                                            // it is a big transfer, others go first
 }
 
 // watchedConn remembers since when the other side owes us an answer.
 type watchedConn struct {
-	net.Conn
+	*batchConn
 	waiting atomic.Int64 // unix nanoseconds of the first unanswered write
 	heard   atomic.Int64 // and of the last read
 	in, out atomic.Int64
 }
 
 func (c *watchedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
+	n, err := c.batchConn.Read(p)
 	if n > 0 {
 		c.waiting.Store(0)
 		c.heard.Store(time.Now().UnixNano())
@@ -90,7 +65,7 @@ func (c *watchedConn) Read(p []byte) (int, error) {
 
 func (c *watchedConn) Write(p []byte) (int, error) {
 	c.waiting.CompareAndSwap(0, time.Now().UnixNano())
-	n, err := c.Conn.Write(p)
+	n, err := c.batchConn.Write(p)
 	c.out.Add(int64(n))
 	return n, err
 }
@@ -100,8 +75,9 @@ type carrier struct {
 	addr    string
 	browser string // its family
 	conn    *watchedConn
-	h2      *http2.ClientConn
+	way     way
 	binding []byte // ties signatures to this connection
+	bulk    bool   // for big transfers, the rest goes through the other one
 
 	// Guarded by pool.mu.
 	streams map[*meter]bool // open now
@@ -175,6 +151,13 @@ func (p *pool) forget(c *carrier) {
 		p.doneOut.Add(c.conn.out.Load())
 	}
 	c.settled()
+	c.close()
+}
+
+func (c *carrier) close() {
+	if c.way != nil {
+		c.way.Close()
+	}
 	c.conn.Close()
 }
 
@@ -291,7 +274,8 @@ func newPool(cfg ClientConfig) *pool {
 }
 
 func (p *pool) tlsConfig() *utls.Config {
-	c := &utls.Config{ServerName: p.cfg.Name, RootCAs: p.cfg.Roots}
+	c := &utls.Config{ServerName: p.cfg.Name, RootCAs: p.cfg.Roots,
+		DynamicRecordSizingDisabled: true} // browsers fill their records from the start
 	if p.cfg.Pin != (Pin{}) {
 		c.InsecureSkipVerify = true // replaced by the pin
 		c.VerifyPeerCertificate = func(certs [][]byte, _ [][]*x509.Certificate) error {
@@ -306,7 +290,7 @@ func (p *pool) tlsConfig() *utls.Config {
 	return c
 }
 
-func (p *pool) open(ctx context.Context, addr string) (*carrier, error) {
+func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, error) {
 	start := time.Now()
 	dctx, cancel := context.WithTimeout(ctx, p.t.Connect)
 	raw, err := p.cfg.Dial(dctx, "tcp", addr)
@@ -315,7 +299,7 @@ func (p *pool) open(ctx context.Context, addr string) (*carrier, error) {
 		return nil, err
 	}
 	tune(raw)
-	w := &watchedConn{Conn: raw}
+	w := &watchedConn{batchConn: &batchConn{Conn: raw}}
 	browser := p.browser()
 	c, err := p.handshake(ctx, w, browser)
 	if err != nil {
@@ -329,13 +313,13 @@ func (p *pool) open(ctx context.Context, addr string) (*carrier, error) {
 	took := time.Since(start)
 	p.lastOpen.Store(int64(took))
 	p.event(Event{Kind: Connected, Address: addr, Browser: browser.Family, Took: took})
-	c.addr, c.browser, c.conn = addr, browser.Family, w
+	c.addr, c.browser, c.conn, c.bulk = addr, browser.Family, w, bulk
 	c.freeAt, c.seen = time.Now(), wallClock()
 	c.streams, c.ask = map[*meter]bool{}, make(chan struct{}, 1)
 	return c, nil
 }
 
-func (p *pool) handshake(ctx context.Context, w net.Conn, browser browser) (*carrier, error) {
+func (p *pool) handshake(ctx context.Context, w *watchedConn, browser browser) (*carrier, error) {
 	u, err := newUClient(w, p.tlsConfig(), browser)
 	if err != nil {
 		return nil, err
@@ -357,11 +341,12 @@ func (p *pool) handshake(ctx context.Context, w net.Conn, browser browser) (*car
 	if err != nil {
 		return nil, err
 	}
-	h2, err := (&http2.Transport{DisableCompression: true}).NewClientConn(u)
-	if err != nil {
+	h := newH2Conn(u, w.batchConn, true, clientWindows)
+	if err := h.write(h.hello()); err != nil {
 		return nil, err
 	}
-	return &carrier{h2: h2, binding: binding}, nil
+	go h.run(nil)
+	return &carrier{way: &h2Way{h, browser, p.cfg.Name}, binding: binding}, nil
 }
 
 // addresses returns servers in order of preference, avoided ones last.
@@ -382,7 +367,7 @@ var errMoved = errors.New("the device moved to another network")
 // connect tries the servers in turn and adds the first that works. It does not
 // wait long for a slow one before it tries the next. A failure on a network that
 // the device has left says nothing about the servers.
-func (p *pool) connect() error {
+func (p *pool) connect(bulk bool) error {
 	p.mu.Lock()
 	network := p.network
 	p.mu.Unlock()
@@ -402,12 +387,12 @@ func (p *pool) connect() error {
 		p.lastDial = time.Now()
 		p.mu.Unlock()
 		go func() {
-			c, err := p.open(ctx, addr)
+			c, err := p.open(ctx, addr, bulk)
 			select {
 			case done <- attempt{addr, c, err}:
 			case <-ctx.Done(): // another one was faster or nobody waits
 				if err == nil {
-					c.conn.Close()
+					c.close()
 				}
 			}
 		}()
@@ -434,15 +419,15 @@ func (p *pool) connect() error {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if network.Err() != nil {
-				a.c.conn.Close()
+				a.c.close()
 				return errMoved
 			}
 			delete(p.avoid, a.addr)
 			for _, addr := range running[:place] { // had a head start and lost
 				p.avoid[addr] = time.Now().Add(p.t.Penalty)
 			}
-			if p.enough() { // the one in doubt has answered meanwhile
-				a.c.conn.Close()
+			if p.enough(bulk) { // the one in doubt has answered meanwhile
+				a.c.close()
 				return nil
 			}
 			p.carriers = append(p.carriers, a.c)
@@ -474,15 +459,9 @@ func noServer(errs []error) error {
 	return because(why, all)
 }
 
-// enough tells that there are as many good connections as allowed; p.mu is held.
-func (p *pool) enough() bool {
-	good := 0
-	for _, c := range p.carriers {
-		if c.doubt == nil && c.h2.CanTakeNewRequest() {
-			good++
-		}
-	}
-	return good >= max(1, p.cfg.Connections)
+// enough tells that a good connection of this kind is there already; p.mu is held.
+func (p *pool) enough(bulk bool) bool {
+	return slices.ContainsFunc(p.carriers, func(c *carrier) bool { return c.bulk == bulk && c.doubt == nil && c.way.canOpen() })
 }
 
 func (p *pool) avoided(addr string) bool {
@@ -555,7 +534,7 @@ func (p *pool) watch(c *carrier) {
 		if !listed {
 			return
 		}
-		if st := c.h2.State(); st.Closed || st.Closing {
+		if c.way.over() {
 			p.drop(c)
 			p.event(c.farewell(Disconnected, nil))
 			return
@@ -575,7 +554,7 @@ func (p *pool) watch(c *carrier) {
 		}
 		before := c.conn.in.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
-		err := c.h2.Ping(ctx)
+		err := c.way.ping(ctx)
 		cancel()
 		p.mu.Lock()
 		p.slept(c) // while it waited for the pong
@@ -663,7 +642,7 @@ func (p *pool) share() *round {
 		case <-network.Done():
 		}
 		r.start = time.Now()
-		r.err = p.connect()
+		r.err = p.connect(false)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.rounds.add(r.err)
@@ -683,67 +662,20 @@ func (p *pool) warm(ctx context.Context) error {
 	return err
 }
 
-// How badly a stream fits a connection. A lost packet or a full queue stops all
-// streams of a connection, so a call must not share one with a download.
-const (
-	fits = iota
-	slow // next to a download: works, but another connection is better
-	bad  // a call next to a download: worth waiting for another connection
-)
-
-func (p *pool) fit(c *carrier, m *meter) int {
-	call, heavy := false, false
-	for s := range c.streams {
-		run := s.current(p.t.Pause)
-		call = call || s.udp && run >= callFrom
-		heavy = heavy || !s.udp && run >= p.t.Heavy
-	}
-	switch {
-	case m.udp && heavy, !m.udp && call: // any TCP stream may become a download
-		return bad
-	case heavy:
-		return slow
-	}
-	return fits
-}
-
-// apart tells how unwelcome a stream is by the kind of the others: UDP flows keep
-// together, so that another connection stays free for a download.
-func (c *carrier) apart(m *meter) int {
-	udp := 0
-	for s := range c.streams {
-		if s.udp {
-			udp++
-		}
-	}
-	switch {
-	case !m.udp:
-		return udp
-	case udp > 0:
-		return 0
-	}
-	return 1 + len(c.streams)
-}
-
-// pick returns the best connection for a stream and opens an extra one if that
-// helps. When it is better to wait, it returns a channel that tells when to ask
-// again and for how long it is worth waiting. A stream that has waited longer takes
-// what there is, or needs a new connection if there is nothing.
+// pick returns the connection for a stream. When it is better to wait, it returns a
+// channel that tells when to ask again and for how long it is worth waiting. A stream that
+// has waited longer takes what there is, or needs a new connection if there is nothing.
 func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var best, doubted *carrier
-	var rank [3]int
 	for _, c := range p.carriers {
 		if p.slept(c); c.doubt != nil {
 			doubted = c
 			continue
 		}
-		if !c.h2.CanTakeNewRequest() {
-			continue
-		}
-		if r := [3]int{p.fit(c, m), c.apart(m), len(c.streams)}; best == nil || slices.Compare(r[:], rank[:]) < 0 {
-			best, rank = c, r
+		if c.way.canOpen() && (best == nil || best.bulk && !c.bulk) {
+			best = c
 		}
 	}
 	if best == nil {
@@ -752,31 +684,57 @@ func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, 
 		}
 		return nil, nil, 0
 	}
-	fit := rank[0]
-	if (fit != fits || len(best.streams) >= p.t.Busy) && len(p.carriers) < p.cfg.Connections && p.opening == nil &&
-		// Two streams once put together stay so, a call has no time to lose.
-		(fit == bad || time.Since(p.lastDial) > p.t.Spacing) && p.extras.rest(p.t.Spacing, p.t.Penalty) <= 0 {
-		p.extra()
-	}
-	if fit == bad && p.opening != nil && waited < p.t.Patience {
-		return nil, p.opening, p.t.Patience - waited
+	if best.bulk { // it does for now
+		p.extra(false)
 	}
 	best.streams[m] = true
 	return best, nil, 0
 }
 
-// extra opens one more connection in the background; p.mu is held.
-func (p *pool) extra() {
+// takeBulk returns the connection for big transfers and opens it when needed. It returns
+// nil if a stream should stay where it is.
+func (p *pool) takeBulk(from *carrier, m *meter) *carrier {
+	if p.cfg.Connections < 2 || from.bulk {
+		return nil
+	}
+	for first := true; ; first = false {
+		p.mu.Lock()
+		for _, c := range p.carriers {
+			if c.bulk && c.doubt == nil && c.way.canOpen() {
+				c.streams[m] = true
+				p.mu.Unlock()
+				return c
+			}
+		}
+		opening := p.extra(true)
+		p.mu.Unlock()
+		if !first || opening == nil {
+			return nil
+		}
+		<-opening
+	}
+}
+
+// extra opens one more connection in the background unless that has just been tried and
+// returns a channel that is closed at the end. p.mu is held.
+func (p *pool) extra(bulk bool) <-chan struct{} {
+	if p.opening != nil {
+		return p.opening
+	}
+	if time.Since(p.lastDial) < p.t.Spacing && !bulk || p.extras.rest(p.t.Spacing, p.t.Penalty) > 0 {
+		return nil
+	}
 	done := make(chan struct{})
 	p.opening = done
 	go func() {
-		err := p.connect()
+		err := p.connect(bulk)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.extras.add(err)
 		p.opening = nil
 		close(done)
 	}()
+	return done
 }
 
 func (p *pool) release(c *carrier, m *meter) {

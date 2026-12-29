@@ -55,7 +55,7 @@ def request(name, code, message, note=None, **fields):
     return result
 
 
-def start(version=1):
+def start(version=2):
     return number(version, 1) + KEY_ID
 
 
@@ -68,7 +68,7 @@ def usual(name, code, kind, port, host, options=(), note=None):
         code,
         message,
         note,
-        version=1,
+        version=2,
         kind=kind,
         port=port,
         host=host,
@@ -86,16 +86,16 @@ REQUESTS = [
     request(
         "unsupported version",
         1,
-        start(version=2) + b"\xff\xff",
+        start(version=3) + b"\xff\xff",
         "only the version, the key id and the signature have a known place in another version",
-        version=2,
+        version=3,
     ),
     request(
         "malformed: the host is cut",
         4,
         start() + number(TCP, 1) + number(443, 2) + number(11, 1) + b"exam",
         "the length of the host is 11, but only 4 bytes follow",
-        version=1,
+        version=2,
         kind=TCP,
         port=443,
     ),
