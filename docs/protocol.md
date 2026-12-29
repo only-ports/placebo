@@ -182,6 +182,26 @@ A TLS handshake inside of the tunnel can be recognized by the sizes of its messa
 direction carry padding of a random length: from 64 to 1087 bytes if the content is shorter than 4096 bytes, up to 255
 bytes otherwise. This is advice, a receiver takes any padding.
 
+## Looking like a browser
+
+The protocol does not depend on this page's advice here, but whoever writes a client should follow it: all of this is seen from
+outside, without any key. The numbers are from connections of Chrome 159 to a test server.
+
+- **TLS over TCP.** The ClientHello of a current browser, with everything that is random in it made anew. Records of full size
+  from the start.
+- **HTTP/2.** The preface, the settings (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`,
+  `MAX_HEADER_LIST_SIZE` 262144) and one window update for the connection go in one record of 92 bytes. Then the client sends
+  window updates only when it has read 3 MB of a stream or 7.5 MB of the connection, each in a record of its own. That makes
+  less than one record per 2 MB of a download. Usual HTTP libraries send more than a hundred, and nothing gives a client away
+  as easily. The sizes of the windows are not visible, so they may be larger than those of the browser.
+- **QUIC.** Two first packets of 1250 bytes with the numbers 1 and 2, connection IDs of 8 and 0 bytes. The first one has the
+  first 55 to 86 bytes of the ClientHello and its end, half of it in all, the second one the middle, both in pieces, with 2 to
+  10 `PING` frames and padding between them in any order. The order of extensions and of transport parameters is random. The
+  client does not acknowledge the first packet of the server on its own, never sends packets of more than 1250 bytes, and
+  acknowledges every second packet at first and every tenth after a hundred.
+- **Connections.** Two at once to a server at most, and one by HTTP/3 next to them. Some networks stop a client that opens a
+  fourth one by TCP within a minute.
+
 ## Versions
 
 The first nine bytes of a request, the first three bytes of an answer, the place of both signatures and what they cover

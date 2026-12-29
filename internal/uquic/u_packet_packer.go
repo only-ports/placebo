@@ -76,6 +76,13 @@ func (p *uPacketPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteC
 			return p.packPlannedInitial(initialSealer, v)
 		}
 	}
+	if initialSealer != nil && p.perspective == protocol.PerspectiveClient && !p.initialStream.HasData() && !p.retransmissionQueue.HasData(protocol.EncryptionInitial) {
+		// Browsers do not acknowledge the first packet of the server on its own: the next
+		// ones, with keys that only its receiver can have, say enough.
+		if _, err := p.cryptoSetup.GetHandshakeSealer(); err == nil {
+			initialSealer = nil
+		}
+	}
 	if initialSealer != nil {
 		initialMaxSize := maxSize - protocol.ByteCount(initialSealer.Overhead())
 		// [UQUIC] Cap the CRYPTO popped for this Initial datagram so the spec can pin the

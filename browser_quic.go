@@ -20,7 +20,8 @@ const (
 	quicPacket     = 1250
 	trustAnchorsID = 0xca34 // an extension that uTLS does not know
 
-	quicInitialRTT = 0x3127 // transport parameters of Google
+	quicVersions   = 0x11   // transport parameters
+	quicInitialRTT = 0x3127 // of Google
 	quicOptions    = 0x3128
 )
 
@@ -42,7 +43,7 @@ func quicSpec(rtt time.Duration) (quic.QUICSpec, error) {
 		utls.InitialMaxStreamsUni(103),
 		utls.InitialSourceConnectionID([]byte{}),
 		utls.MaxDatagramFrameSize(65536),
-		&utls.VersionInformation{ChoosenVersion: utls.VERSION_1, AvailableVersions: []uint32{utls.VERSION_GREASE, utls.VERSION_1}},
+		&utls.FakeQUICTransportParameter{Id: quicVersions, Val: quicVersionList()},
 		&utls.FakeQUICTransportParameter{Id: quicOptions, Val: []byte("ORIG")},
 		quic.VariableLengthGREASEQTP(17),
 	}
@@ -93,6 +94,16 @@ func quicSpec(rtt time.Duration) (quic.QUICSpec, error) {
 	}, nil
 }
 
+// quicVersionList has the version in use, and those that would do: one that is made up, for
+// which only numbers like 0x?a?a?a?a are allowed, and the same again.
+func quicVersionList() []byte {
+	b := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
+	for i := range 4 {
+		b[4+i] = byte(rand.IntN(16))<<4 | 0x0a
+	}
+	return b
+}
+
 // quicVarint writes a number the shortest way.
 func quicVarint(n uint64) []byte {
 	switch {
@@ -115,7 +126,7 @@ func chromeFrames(length, least, most int) quic.QUICRandomFrames {
 func (chromeFlight) BuildFlight(hello []byte, budgets []quic.InitialDatagramBudget) ([][]byte, error) {
 	head := 55 + rand.IntN(32)
 	tail := len(hello)/2 - head
-	room := func(i int) int { return budgets[min(i, len(budgets)-1)].MaxFrameBytes }
+	room := func(i int) int { return budgets[min(i, len(budgets)-1)].MaxFrameBytes - i } // the second number takes a byte more
 	f := quic.QUICRandomFlightFrames{PerDatagram: []quic.QUICRandomFlightDatagram{
 		{CryptoRanges: []quic.QUICCryptoRange{{Offset: 0, Length: head}, {Offset: -tail}}, Frames: chromeFrames(room(0), 1, 5)},
 		{CryptoRanges: []quic.QUICCryptoRange{{Offset: head, Length: -tail}}, Frames: chromeFrames(room(1), 5, 12)},
