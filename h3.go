@@ -53,6 +53,9 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 	s.mu.Lock()
 	s.quic = append(s.quic, h, c)
 	s.mu.Unlock()
+	if u, ok := c.(*net.UDPConn); ok {
+		c = newPacketSocket(u, false, nil)
+	}
 	return h.Serve(c)
 }
 
@@ -462,7 +465,7 @@ func (p *h3Asked) wait(ctx context.Context) ([]hpack.HeaderField, error) {
 	return fields, nil
 }
 
-// watchedPackets is the socket of a client.
+// watchedPackets is the socket of a client that a program has made in its own way.
 type watchedPackets struct {
 	net.Conn // connected to the server
 	watch    *watch
@@ -490,12 +493,11 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u, ok := raw.(*net.UDPConn); ok { // the usual sizes hold a few milliseconds of a fast line
-		_ = u.SetReadBuffer(4 << 20)
-		_ = u.SetWriteBuffer(1 << 20)
-	}
 	w := &watch{}
-	packets := &watchedPackets{raw, w}
+	var packets net.PacketConn = &watchedPackets{raw, w}
+	if u, ok := raw.(*net.UDPConn); ok {
+		packets = newPacketSocket(u, true, w)
+	}
 	spec, err := quicSpec(time.Duration(p.quicRTT.Load()))
 	if err != nil {
 		raw.Close()

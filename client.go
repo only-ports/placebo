@@ -318,20 +318,24 @@ func (s *stream) sent(n int) {
 	}
 }
 
-// isBig counts and tells if the stream is a big transfer that does not belong here. HTTP/3
-// is quicker at the start but costs more work, so a few megabytes of all streams together
-// are fine there, and more on a line so slow that the work does not matter.
+// isBig counts and tells if the stream is a big transfer that does not belong here.
+//
+// HTTP/3 costs more work, but a new TCP connection needs some round trips to get up to
+// speed. So a transfer leaves only when it has gone on for so long that this does not
+// matter much, together with the others next to it.
 func (s *stream) isBig(own, all *run, n int) bool {
 	t := s.client.pool.t
 	big := own.add(n, t.Pause) >= t.Heavy
 	together := all.add(n, t.Pause)
-	if s.carrier.quic() && (together < t.HeavyQUIC || together < slowTimes*t.HeavyQUIC && all.speed() < slowLine) {
+	if s.carrier.quic() && (together < t.HeavyQUIC || all.lasts() < startsWorth*s.carrier.rtt) {
 		return false
 	}
 	return big && s.id != (streamID{}) && !s.meter.udp
 }
 
-const slowTimes = 4
+// startsWorth is how many round trips a transfer has to last before it may change to a
+// connection that starts anew.
+const startsWorth = 20
 
 func (s *stream) move() {
 	if s.moving.CompareAndSwap(false, true) {

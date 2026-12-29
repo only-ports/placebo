@@ -30,10 +30,10 @@ func (r *run) add(n int, pause time.Duration) int64 {
 	return r.bytes.Add(int64(n))
 }
 
+func (r *run) lasts() time.Duration { return time.Duration(r.last.Load() - r.begun.Load()) }
+
 // speed is in bytes per second.
-func (r *run) speed() float64 {
-	return float64(r.bytes.Load()) / max(time.Duration(r.last.Load()-r.begun.Load()).Seconds(), 1e-3)
-}
+func (r *run) speed() float64 { return float64(r.bytes.Load()) / max(r.lasts().Seconds(), 1e-3) }
 
 // meter belongs to a stream.
 type meter struct {
