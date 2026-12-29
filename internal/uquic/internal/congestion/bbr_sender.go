@@ -61,6 +61,7 @@ type bbrSender struct {
 	lineLost, lineAll protocol.ByteCount // without rounds that have overfilled a queue
 
 	roundRTT    time.Duration // the smallest
+	drops       int           // rounds in a row that have lost a lot
 	lostInRound protocol.ByteCount
 	ackInRound  protocol.ByteCount
 
@@ -97,11 +98,12 @@ const (
 	bbrStartupQueue  = 4 * time.Millisecond
 	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
 
-	bbrGuardLoss = 0.25
-	bbrCareful   = 100 // rounds
+	bbrGuardLoss   = 0.25
+	bbrGuardRounds = 3
+	bbrCareful     = 50 // rounds
 
 	bbrTooMuch       = 0.08 // lost in a round: more than a bad line loses by itself
-	bbrJudgeCeiling  = 250  // packets at least
+	bbrJudgeCeiling  = 400  // packets at least
 	bbrCeilingCut    = 0.85 // at most at once
 	bbrCeilingRounds = 3
 	bbrCeilingStep   = 0.02
@@ -268,8 +270,14 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 	} else {
 		b.busy++
 	}
-	// Of a hundred packets a bad line may lose that many by chance.
-	tooMuch := lost > bbrGuardLoss || lost > bbrStartupLoss && all >= bbrJudgeCeiling*b.mss
+	// A bad line may lose that many in a round by chance, it often takes several neighbours
+	// at once. A guard takes them in one round after the other, or a large part of very many.
+	if lost > bbrStartupLoss {
+		b.drops++
+	} else if all >= bbrJudgeLoss*b.mss {
+		b.drops = 0
+	}
+	tooMuch := lost > bbrGuardLoss && all >= bbrJudgeCeiling*b.mss || lost > bbrStartupLoss && all >= bbrJudgeLine*b.mss || b.drops >= bbrGuardRounds
 	if tooMuch {
 		// Something drops what is too much. More of it would only be dropped too.
 		b.filled, b.fullBW = true, max(b.fullBW, b.bw.get())

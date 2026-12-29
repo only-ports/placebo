@@ -22,9 +22,11 @@ type governor struct {
 	full   bool // the end of the line has been found
 	cycle  int  // of governorCycle
 	late   int  // rounds with a long queue
+	told   bool // the speed is from another connection
 
 	judged lineState // when losses were looked at last
 	lost   float64   // part of the packets
+	extra  float64   // times the speed is what the kernel has to be told
 
 	begun time.Time // when it has looked for the speed from the beginning
 }
@@ -49,6 +51,7 @@ const (
 	governorRounds = 10
 	governorLate   = 3
 	governorTries  = 3
+	governorExtra  = 1.3
 	governorJudge  = 300 // packets, enough to tell how many are lost
 	governorAgain  = 10 * time.Second
 	governorIdle   = time.Second
@@ -82,7 +85,7 @@ func (g *governor) begins() {
 		return
 	}
 	g.begun = now
-	g.best, g.rates, g.full, g.grows = 0, nil, false, 0
+	g.best, g.rates, g.full, g.grows, g.extra = 0, nil, false, 0, 1
 	g.line.pace(0)
 	g.line.restart()
 }
@@ -99,7 +102,8 @@ func (g *governor) learn(speed float64, minRTT time.Duration) {
 		return // it knows better
 	}
 	g.begun, g.lastAt = time.Now(), time.Now()
-	g.best, g.rates, g.full, g.cycle = speed, []float64{speed}, true, governorCruise
+	g.best, g.rates, g.full, g.cycle, g.extra = speed, []float64{speed}, true, governorCruise, 1
+	g.told = true
 	g.line.pace(speed)
 }
 
@@ -170,11 +174,22 @@ func (g *governor) pass() {
 		g.line.restart()
 		return
 	}
+	if g.told && rate > g.best*0.85 { // so fast is this connection too, now see if there is more
+		g.told, g.cycle = false, governorOpens
+	}
 	if g.cycle == 0 && g.late > 0 {
 		g.cycle = governorDrains
 	}
 	if g.cycle == governorOpens {
 		g.line.restart()
+	}
+	// The kernel sends slower than it is told, on a fast line much slower. A little does not
+	// matter, it keeps the queue away.
+	switch even := g.cycle > governorCruise+2 || g.cycle == 0; {
+	case queued:
+		g.extra = max(1, g.extra*0.97)
+	case even && rate < g.best*0.96:
+		g.extra = min(governorExtra, g.extra*(1+(g.best*0.97/rate-1)/2))
 	}
 	gain := governorCycle[g.cycle].alone
 	if g.late >= governorLate {
@@ -182,7 +197,7 @@ func (g *governor) pass() {
 	} else if queued {
 		gain = governorCycle[g.cycle].queued
 	}
-	g.line.pace(g.best * gain / (1 - g.lost))
+	g.line.pace(g.best * gain * g.extra / (1 - g.lost))
 	g.cycle = (g.cycle + 1) % len(governorCycle)
 }
 

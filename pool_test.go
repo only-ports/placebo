@@ -583,7 +583,9 @@ func TestBigTransfersMove(t *testing.T) {
 		w.settles(t, "*B", "B")
 	})
 	t.Run("and those that are there already", func(t *testing.T) {
-		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Heavy = 100 << 10 })
+		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) {
+			tm.Heavy, tm.Ping = 100<<10, 2*time.Second // the answer has to pass the downloads
+		})
 		w.pool.wide = false
 		for range 3 {
 			w.download(t, endless(t))

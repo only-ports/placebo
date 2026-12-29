@@ -16,6 +16,7 @@ type pretended struct {
 	arrived float64
 	past    []arrival // the last round trip
 	loss    float64
+	late    float64 // the part of its speed that a kernel does not reach
 	slow    float64 // what the application has per second, 0 means enough
 
 	restarts int
@@ -32,7 +33,7 @@ func (p *pretended) step(d time.Duration) {
 	time.Sleep(d)
 	speed := 2 * p.rate
 	if p.pacing > 0 {
-		speed = min(speed, p.pacing)
+		speed = min(speed, p.pacing*(1-p.late))
 	}
 	if p.slow > 0 {
 		speed = min(speed, p.slow)
@@ -84,6 +85,7 @@ func TestGovernor(t *testing.T) {
 		"wide":       {rate: 700e6 / 8, rtt: 110 * time.Millisecond},
 		"near, fast": {rate: 700e6 / 8, rtt: 8 * time.Millisecond},
 		"slow":       {rate: 4e6 / 8, rtt: 80 * time.Millisecond},
+		"slow timer": {rate: 700e6 / 8, rtt: 10 * time.Millisecond, late: 0.11},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			g := &governor{line: &line}
@@ -91,7 +93,7 @@ func TestGovernor(t *testing.T) {
 			line.transfer(g, 2*time.Second)
 			share, waits := line.transfer(g, 10*time.Second)
 			t.Logf("%s: %.0f%% of the line, waits %v", name, 100*share, waits)
-			if share < 0.9 || waits > line.rtt/4+4*time.Millisecond {
+			if share < 0.95 || waits > line.rtt/4+4*time.Millisecond {
 				t.Errorf("%s: %.0f%% of the line, waits %v", name, 100*share, waits)
 			}
 			line.rate /= 2

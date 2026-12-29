@@ -289,6 +289,9 @@ func (s *stream) goTo(c *carrier) {
 	s.mu.Unlock()
 	if ended || !s.ask(c) {
 		s.client.pool.release(c, s.meter)
+		if !s.mayMove() { // the server did not want it, which may change
+			time.AfterFunc(4*settles, func() { s.moving.Store(false) })
+		}
 	}
 }
 
@@ -335,7 +338,7 @@ func (s *stream) isBig(own, all *run, n int) bool {
 
 // startsWorth is how many round trips a transfer has to last before it may change to a
 // connection that starts anew.
-const startsWorth = 20
+const startsWorth = 10
 
 func (s *stream) move() {
 	if s.moving.CompareAndSwap(false, true) {

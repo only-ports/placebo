@@ -179,7 +179,7 @@ comes after that part already goes through the new one. A new TCP connection nee
 this way nobody waits for it. Four round trips of data are a good size for that part.
 
 When to move is up to the client. In HTTP/2 a good moment is when a direction has carried 1 MB without a pause. In HTTP/3 it
-is when all streams together have carried 4 MB and that has taken 20 round trips, because something short is over sooner
+is when all streams together have carried 4 MB and that has taken 10 round trips, because something short is over sooner
 where it is. A server refuses with code `3` to take a stream from HTTP/3 to HTTP/2 when that would make it slower: if its
 kernel has no BBR, if more than one of 200 packets is lost on a line of less than 150 Mbit/s, or if the line holds more than
 the buffer of a TCP connection.

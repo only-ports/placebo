@@ -26,6 +26,7 @@ type line struct {
 	seed  uint64
 	spare protocol.ByteCount // not a queue, but a guard that drops what goes over the rate for longer than this
 	acks  int                // packets before an acknowledgement, 2 by default
+	clump int                // so many packets in a row are lost together, 1 by default
 }
 
 type simEvent struct {
@@ -94,6 +95,13 @@ func simulate(l line, last time.Duration) simResult {
 		return l.chunk, l.pause
 	}
 	ready, _ = fresh()
+	badClump, clumpLost := protocol.PacketNumber(-1), false
+	lose := func(n protocol.PacketNumber) bool {
+		if c := n / protocol.PacketNumber(max(l.clump, 1)); c != badClump {
+			badClump, clumpLost = c, rnd.Float64() < l.loss
+		}
+		return clumpLost
+	}
 	var send func()
 	acked := func(list []protocol.PacketNumber) {
 		largest := list[len(list)-1]
@@ -197,7 +205,7 @@ func simulate(l line, last time.Duration) simResult {
 			if l.spare > 0 {
 				tokens = min(float64(l.spare), tokens+(now-tokensAt).Seconds()*l.rate)
 				tokensAt = now
-				if tokens < float64(simPacket) || rnd.Float64() < l.loss {
+				if gone := lose(n); gone || tokens < float64(simPacket) {
 					continue
 				}
 				tokens -= float64(simPacket)
@@ -209,7 +217,7 @@ func simulate(l line, last time.Duration) simResult {
 			}
 			free = max(free, now)
 			wait := free - now
-			if int(wait.Seconds()*l.rate)/int(simPacket) >= l.queue || rnd.Float64() < l.loss {
+			if gone := lose(n); gone || int(wait.Seconds()*l.rate)/int(simPacket) >= l.queue {
 				continue
 			}
 			if now > warm {
@@ -251,10 +259,14 @@ const mbit = 1e6 / 8
 
 // The start of a transfer must not depend on what was sent before it, or on luck.
 func TestBBRStarts(t *testing.T) {
-	for _, loss := range []float64{0.01, 0.03} {
+	for _, c := range []struct {
+		loss  float64
+		clump int
+	}{{0.01, 1}, {0.03, 1}, {0.03, 16}} {
+		loss := c.loss
 		var firsts, mores []time.Duration
 		for seed := range uint64(40) {
-			r := simulate(line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: loss, quiet: 5 * time.Second, pages: true, seed: seed}, 9*time.Second)
+			r := simulate(line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: loss, clump: c.clump, quiet: 5 * time.Second, pages: true, seed: seed}, 9*time.Second)
 			firsts, mores = append(firsts, r.first), append(mores, r.more)
 		}
 		slices.Sort(firsts)
@@ -262,7 +274,7 @@ func TestBBRStarts(t *testing.T) {
 		show := func(d []time.Duration) string {
 			return fmt.Sprint(d[len(d)/2].Round(time.Millisecond), ", at worst ", d[len(d)-1].Round(time.Millisecond))
 		}
-		t.Logf("%.0f%% loss: 1 MB after %s, 16 MB after %s", 100*loss, show(firsts), show(mores))
+		t.Logf("%.0f%% loss in groups of %d: 1 MB after %s, 16 MB after %s", 100*loss, c.clump, show(firsts), show(mores))
 		if firsts[0] == 0 || firsts[len(firsts)-1] > 700*time.Millisecond || mores[0] == 0 || mores[len(mores)-1] > 2500*time.Millisecond {
 			t.Error("too slow")
 		}
