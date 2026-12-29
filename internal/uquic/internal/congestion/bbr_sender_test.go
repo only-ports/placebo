@@ -1,0 +1,247 @@
+package congestion
+
+import (
+	"container/heap"
+	"math/rand/v2"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/only-ports/placebo/internal/uquic/internal/monotime"
+	"github.com/only-ports/placebo/internal/uquic/internal/protocol"
+	"github.com/only-ports/placebo/internal/uquic/internal/utils"
+)
+
+// line is a bottleneck with a queue between a sender and a receiver.
+type line struct {
+	rate  float64 // bytes per second
+	delay time.Duration
+	queue int // packets
+	loss  float64
+	chunk protocol.ByteCount // that the application has ready at once, 0 means no end
+	pause time.Duration      // before the next one
+	quiet time.Duration      // little to send for so long at first
+}
+
+type simEvent struct {
+	at time.Duration
+	do func()
+	n  int
+}
+
+type simEvents []simEvent
+
+func (e simEvents) Len() int { return len(e) }
+func (e simEvents) Less(i, j int) bool {
+	return e[i].at < e[j].at || e[i].at == e[j].at && e[i].n < e[j].n
+}
+func (e simEvents) Swap(i, j int) { e[i], e[j] = e[j], e[i] }
+func (e *simEvents) Push(x any)   { *e = append(*e, x.(simEvent)) }
+func (e *simEvents) Pop() any     { o := *e; x := o[len(o)-1]; *e = o[:len(o)-1]; return x }
+
+type simResult struct {
+	share  float64       // of the line that was used after the first seconds
+	queued time.Duration // that 95% of packets waited at most
+	first  time.Duration // until 1 MB has arrived
+}
+
+const simPacket = protocol.ByteCount(1400)
+
+// simulate sends through the line and returns what came of it.
+func simulate(l line, last time.Duration) simResult {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	rtt := &utils.RTTStats{}
+	s := NewBBRSender(rtt, simPacket)
+	start := monotime.Now()
+	var now time.Duration
+	at := func() monotime.Time { return start.Add(now) }
+	var events simEvents
+	count := 0
+	after := func(d time.Duration, do func()) {
+		count++
+		heap.Push(&events, simEvent{now + max(d, 0), do, count})
+	}
+	type onWay struct {
+		pn protocol.PacketNumber
+		at time.Duration
+	}
+	var sent []onWay
+	var inFlight, ready, arrived, counted protocol.ByteCount
+	var free time.Duration // when the bottleneck has sent all that waits
+	var waits []time.Duration
+	var pn protocol.PacketNumber
+	var unacked []protocol.PacketNumber
+	var first time.Duration
+	warm := l.quiet + 3*time.Second
+	fresh := func() (protocol.ByteCount, time.Duration) { // what the application has next, and when
+		switch {
+		case now < l.quiet:
+			return simPacket, 90 * time.Millisecond // alone on the line
+		case l.chunk == 0:
+			return 1 << 50, 0
+		}
+		return l.chunk, l.pause
+	}
+	ready, _ = fresh()
+	var send func()
+	acked := func(list []protocol.PacketNumber) {
+		largest := list[len(list)-1]
+		prior := inFlight
+		var got []onWay
+		sent = slices.DeleteFunc(sent, func(p onWay) bool {
+			if slices.Contains(list, p.pn) {
+				got = append(got, p)
+				return true
+			}
+			return false
+		})
+		if len(got) == 0 {
+			return
+		}
+		if p := got[len(got)-1]; p.pn == largest {
+			rtt.UpdateRTT(now-p.at, 0)
+		}
+		sent = slices.DeleteFunc(sent, func(p onWay) bool {
+			if p.pn+3 <= largest || p.pn < largest && now-p.at > rtt.SmoothedRTT()*9/8 {
+				inFlight -= simPacket
+				s.OnCongestionEvent(p.pn, simPacket, prior)
+				return true
+			}
+			return false
+		})
+		for _, p := range got {
+			s.OnPacketAcked(p.pn, simPacket, prior, at())
+			inFlight -= simPacket
+		}
+		send()
+	}
+	ack := func() {
+		if len(unacked) == 0 {
+			return
+		}
+		list := unacked
+		unacked = nil
+		if rnd.Float64() >= l.loss {
+			after(l.delay, func() { acked(list) })
+		}
+	}
+	receive := func(n protocol.PacketNumber) {
+		arrived += simPacket
+		if now < l.quiet {
+			arrived = 0
+		}
+		if first == 0 && arrived >= 1<<20 {
+			first = now - l.quiet
+		}
+		if now > warm {
+			counted += simPacket
+		}
+		if unacked = append(unacked, n); len(unacked) >= 2 {
+			ack()
+		} else {
+			after(25*time.Millisecond, func() {
+				if len(unacked) > 0 && unacked[0] == n {
+					ack()
+				}
+			})
+		}
+	}
+	timer := 0 // the number of the last one, the others do nothing
+	send = func() {
+		for {
+			if ready < simPacket {
+				if a, ok := s.(interface{ OnAppLimited(protocol.ByteCount) }); ok {
+					a.OnAppLimited(inFlight)
+				}
+				return
+			}
+			if !s.CanSend(inFlight) {
+				return
+			}
+			if !s.HasPacingBudget(at()) {
+				timer++
+				mine := timer
+				after(s.TimeUntilSend(inFlight).Sub(start)-now, func() {
+					if mine == timer {
+						send()
+					}
+				})
+				return
+			}
+			if ready -= simPacket; ready < simPacket {
+				_, pause := fresh()
+				after(pause, func() { more, _ := fresh(); ready += more; send() })
+			}
+			inFlight += simPacket
+			pn++
+			n := pn
+			sent = append(sent, onWay{n, now})
+			s.OnPacketSent(at(), inFlight, n, simPacket, true)
+			free = max(free, now)
+			wait := free - now
+			if int(wait.Seconds()*l.rate)/int(simPacket) >= l.queue || rnd.Float64() < l.loss {
+				continue
+			}
+			if now > warm {
+				waits = append(waits, wait)
+			}
+			free += time.Duration(float64(simPacket) / l.rate * float64(time.Second))
+			after(free-now+l.delay, func() { receive(n) })
+		}
+	}
+	send()
+	probe := func() {}
+	probe = func() { // a timeout that finds the last packets lost
+		if len(sent) > 0 && now-sent[len(sent)-1].at > 3*rtt.SmoothedRTT()+100*time.Millisecond {
+			for _, p := range sent {
+				inFlight -= simPacket
+				s.OnCongestionEvent(p.pn, simPacket, inFlight)
+			}
+			sent = nil
+			send()
+		}
+		after(50*time.Millisecond, probe)
+	}
+	probe()
+	for len(events) > 0 && now < last {
+		e := heap.Pop(&events).(simEvent)
+		now = e.at
+		e.do()
+	}
+	slices.Sort(waits)
+	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first}
+	if len(waits) > 0 {
+		r.queued = waits[len(waits)*95/100]
+	}
+	return r
+}
+
+const mbit = 1e6 / 8
+
+func TestBBR(t *testing.T) {
+	for name, c := range map[string]struct {
+		line
+		share  float64
+		queued time.Duration
+	}{
+		"no loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000}, 0.9, 30 * time.Millisecond},
+		"1% loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01}, 0.9, 30 * time.Millisecond},
+		"3% loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.03}, 0.85, 30 * time.Millisecond},
+		"small queue":     {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 50}, 0.8, 30 * time.Millisecond},
+		"slow":            {line{rate: 5 * mbit, delay: 50 * time.Millisecond, queue: 200}, 0.85, 60 * time.Millisecond},
+		"fast and near":   {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000}, 0.85, 10 * time.Millisecond},
+		"fast and far":    {line{rate: 400 * mbit, delay: 55 * time.Millisecond, queue: 5000}, 0.85, 50 * time.Millisecond},
+		"after silence":   {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second}, 0.9, 30 * time.Millisecond},
+		"in pieces":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, chunk: 64 << 10, pause: 100 * time.Microsecond}, 0.85, 30 * time.Millisecond},
+		"in pieces, loss": {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, chunk: 64 << 10, pause: 300 * time.Microsecond}, 0.85, 30 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := simulate(c.line, 10*time.Second)
+			t.Logf("%.0f%% of the line, waits %v, 1 MB after %v", 100*r.share, r.queued.Round(time.Millisecond), r.first.Round(time.Millisecond))
+			if r.share < c.share || r.queued > c.queued {
+				t.Error("worse than it should be")
+			}
+		})
+	}
+}

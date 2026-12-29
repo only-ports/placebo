@@ -1,0 +1,236 @@
+package placebo
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// udpRelay is a network path for HTTP/3 that can stop passing packets.
+type udpRelay struct {
+	c      net.PacketConn
+	frozen atomic.Bool
+	seen   atomic.Int32 // packets from clients
+}
+
+func newUDPRelay(t *testing.T, upstream string) *udpRelay {
+	t.Helper()
+	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	r := &udpRelay{c: c}
+	go func() {
+		ways := map[string]net.Conn{}
+		b := make([]byte, 2000)
+		for {
+			n, from, err := c.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			r.seen.Add(1)
+			if r.frozen.Load() {
+				continue
+			}
+			up := ways[from.String()]
+			if up == nil {
+				if up, err = net.Dial("udp", upstream); err != nil {
+					continue
+				}
+				t.Cleanup(func() { up.Close() })
+				ways[from.String()] = up
+				go func() {
+					b := make([]byte, 2000)
+					for {
+						n, err := up.Read(b)
+						if err != nil {
+							return
+						}
+						if !r.frozen.Load() {
+							_, _ = c.WriteTo(b[:n], from)
+						}
+					}
+				}()
+			}
+			_, _ = up.Write(b[:n])
+		}
+	}()
+	return r
+}
+
+// quicWorld is a world whose server speaks HTTP/3 too.
+func quicWorld(t *testing.T, change func(*ServerConfig, *ClientConfig, *ClientTuning)) (*world, *udpRelay) {
+	t.Helper()
+	w := newWorld(t, change)
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = w.server.ServeQUIC(socket) }()
+	r := newUDPRelay(t, socket.LocalAddr().String())
+	w.pool.mu.Lock()
+	w.pool.cfg.QUIC = []string{r.c.LocalAddr().String()}
+	w.pool.mu.Unlock()
+	return w, r
+}
+
+func (w *world) ways() (quic, tcp int) {
+	w.pool.mu.Lock()
+	defer w.pool.mu.Unlock()
+	for _, c := range w.pool.carriers {
+		if strings.HasPrefix(c.addr, quicPrefix) {
+			quic++
+		} else {
+			tcp++
+		}
+	}
+	return
+}
+
+func TestQUIC(t *testing.T) {
+	w, _ := quicWorld(t, nil)
+	echo := echoServer(t)
+	var all sync.WaitGroup
+	for i := range 20 {
+		all.Go(func() {
+			if err := w.roundTrip(t, echo, i*5000); err != nil {
+				t.Errorf("stream %d: %v", i, err)
+			}
+		})
+	}
+	all.Wait()
+	if q, tcp := w.ways(); q != 1 || tcp != 0 {
+		t.Errorf("%d connections by HTTP/3, %d by HTTP/2", q, tcp)
+	}
+}
+
+func TestQUICGivesBigTransfersToTCP(t *testing.T) {
+	w, _ := quicWorld(t, nil)
+	echo := echoServer(t)
+	var all sync.WaitGroup
+	for i := range 6 {
+		all.Go(func() {
+			if err := w.roundTrip(t, echo, 3<<20+i); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	all.Wait()
+	if q, tcp := w.ways(); q != 1 || tcp != 1 {
+		t.Errorf("%d connections by HTTP/3, %d by HTTP/2", q, tcp)
+	}
+}
+
+func TestQUICBlocked(t *testing.T) {
+	w, r := quicWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.HurryQUIC = 50 * time.Millisecond })
+	r.frozen.Store(true)
+	start := time.Now()
+	if err := w.roundTrip(t, echoServer(t), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("a network without QUIC costs %v", took)
+	}
+	if q, tcp := w.ways(); q != 0 || tcp != 1 {
+		t.Errorf("%d connections by HTTP/3, %d by HTTP/2", q, tcp)
+	}
+	if w.pool.addresses(false)[0] != w.cl.Addresses[0] {
+		t.Error("QUIC will be tried first again")
+	}
+}
+
+func TestQUICFreezes(t *testing.T) {
+	w, r := quicWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.HurryQUIC = 50 * time.Millisecond })
+	echo := echoServer(t)
+	if err := w.roundTrip(t, echo, 1000); err != nil {
+		t.Fatal(err)
+	}
+	r.frozen.Store(true)
+	start := time.Now()
+	if err := w.roundTrip(t, echo, 1000); err != nil || time.Since(start) > 2*time.Second {
+		t.Errorf("%v after %v", err, time.Since(start))
+	}
+	if !w.happened(Frozen) {
+		t.Error("nobody has noticed")
+	}
+}
+
+func TestQUICDatagrams(t *testing.T) {
+	w, _ := quicWorld(t, nil)
+	s, err := w.client.DialContext(t.Context(), "udp", echoUDP(t, 'q'))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
+	b := make([]byte, 20000)
+	for _, size := range []int{0, 1, 160, 1000, 1400, 9000} { // the last ones do not fit into a packet
+		p := bytes.Repeat([]byte{7}, size)
+		if _, err := s.Write(p); err != nil {
+			t.Fatal(err)
+		}
+		n, err := s.Read(b)
+		if err != nil || n != size+1 {
+			t.Errorf("%d bytes came back as %d, %v", size, n, err)
+		}
+	}
+}
+
+func TestQUICBreakIsNotACleanEnd(t *testing.T) {
+	w, _ := quicWorld(t, nil)
+	ln := listen(t)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = c.Write([]byte("partial"))
+		time.Sleep(50 * time.Millisecond)
+		_ = c.(*net.TCPConn).SetLinger(0)
+		c.Close()
+	}()
+	c := w.connect(t, ln.Addr().String())
+	if got, err := io.ReadAll(c); err == nil {
+		t.Errorf("a reset looks like a clean end after %q", got)
+	}
+}
+
+func TestQUICWrongKey(t *testing.T) {
+	w, r := quicWorld(t, nil)
+	cl := w.cl
+	cl.Key, cl.QUIC = NewKey(), []string{r.c.LocalAddr().String()}
+	c, err := NewClient(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.DialContext(t.Context(), "tcp", "a.test:1"); ReasonOf(err) != ReasonKey {
+		t.Error(err)
+	}
+}
+
+func TestQUICRemovedKey(t *testing.T) {
+	w, _ := quicWorld(t, func(_ *ServerConfig, c *ClientConfig, _ *ClientTuning) { c.Connections = 1 })
+	d, err := w.client.DialContext(context.Background(), "tcp", endless(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := io.CopyN(io.Discard, d, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.server.SetAccess(nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.Copy(io.Discard, d); err == nil || isTimeout(err) {
+		t.Errorf("a removed key goes on: %v", err)
+	}
+}

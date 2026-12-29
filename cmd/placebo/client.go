@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/only-ports/placebo"
@@ -88,6 +89,7 @@ func runClient(ctx context.Context, args []string, out io.Writer) error {
 	c := newCommand("client", "LINK [options]", out)
 	options := newClientOptions(c)
 	socks := c.String("socks", "127.0.0.1:1080", "where applications connect to, SOCKS5")
+	early := c.String("early-ports", "443", "ports of TLS, where applications speak first: their first message goes with the request")
 	args, err := c.parse(args)
 	if err != nil {
 		return err
@@ -102,7 +104,7 @@ func runClient(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	say(out, "SOCKS5 on %s", ln.Addr())
-	proxy := &proxy{client: client, problem: func(err error) { say(out, "%s", explain(err)) }}
+	proxy := &proxy{client: client, early: strings.Split(*early, ","), problem: func(err error) { say(out, "%s", explain(err)) }}
 	go func() { // a wrong link should be noticed now and not in the browser
 		ctx, cancel := context.WithTimeout(ctx, openTimeout)
 		defer cancel()

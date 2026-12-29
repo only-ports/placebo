@@ -1,0 +1,406 @@
+package congestion
+
+import (
+	"math/rand/v2"
+	"time"
+
+	"github.com/only-ports/placebo/internal/uquic/internal/monotime"
+	"github.com/only-ports/placebo/internal/uquic/internal/protocol"
+	"github.com/only-ports/placebo/internal/uquic/internal/utils"
+)
+
+// bbrSender follows BBR (draft-cardwell-iccrg-bbr-congestion-control, version 1) with
+// two changes from its later versions: the start ends early when much is lost, and the
+// window in a steady state is smaller, because a queue is what a call next to a
+// transfer feels.
+type bbrSender struct {
+	rtt *utils.RTTStats
+	mss protocol.ByteCount
+
+	state      bbrState
+	pacingGain float64
+	cwndGain   float64
+	cwnd       protocol.ByteCount
+
+	// Delivery rate: what was acknowledged since a packet was sent.
+	delivered     protocol.ByteCount
+	deliveredTime monotime.Time
+	firstSent     monotime.Time // of the current sampling interval
+	appLimited    protocol.ByteCount
+	inFlight      protocol.ByteCount
+	sent          packetRing
+
+	bw         maxFilter // bytes per second over the last rounds
+	round      int64
+	roundEnd   protocol.ByteCount // the round is over when a packet sent after it is acknowledged
+	roundStart bool
+
+	minRTT      time.Duration
+	minRTTAt    monotime.Time
+	probeDoneAt monotime.Time
+	probeRound  bool
+
+	fullBW      float64
+	fullBWCount int
+	filled      bool
+
+	cycle   int
+	cycleAt monotime.Time
+
+	lostInRound protocol.ByteCount
+	ackInRound  protocol.ByteCount
+
+	budget     protocol.ByteCount
+	budgetTime monotime.Time
+
+	// Bytes acknowledged beyond what the bandwidth explains: receivers and radio
+	// links send acknowledgements in lumps.
+	extraFrom  monotime.Time
+	extraAcked protocol.ByteCount
+	extra      maxFilter
+}
+
+type bbrState int
+
+const (
+	bbrStartup bbrState = iota
+	bbrDrain
+	bbrProbeBW
+	bbrProbeRTT
+)
+
+const (
+	bbrHighGain      = 2.885
+	bbrCwndGain      = 2.0
+	bbrSteadyGain    = 1.5
+	bbrInitialWindow = 32
+	bbrMinWindow     = 4
+	bbrMinRTTWindow  = 10 * time.Second
+	bbrProbeRTTTime  = 200 * time.Millisecond
+	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
+)
+
+var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
+
+// NewBBRSender makes a BBR sender.
+func NewBBRSender(rtt *utils.RTTStats, mss protocol.ByteCount) SendAlgorithmWithDebugInfos {
+	return &bbrSender{rtt: rtt, mss: mss, pacingGain: bbrHighGain, cwndGain: bbrHighGain,
+		cwnd: bbrInitialWindow * mss, bw: maxFilter{window: 10}, extra: maxFilter{window: 10}}
+}
+
+func (b *bbrSender) bandwidth() float64 { return b.bw.get() }
+
+// pacingRate is in bytes per second.
+func (b *bbrSender) pacingRate() float64 {
+	bw := b.bandwidth()
+	if bw == 0 {
+		rtt := b.rtt.SmoothedRTT()
+		if rtt == 0 {
+			rtt = 100 * time.Millisecond
+		}
+		bw = float64(b.cwnd) / rtt.Seconds()
+	}
+	gain := b.pacingGain
+	if b.state == bbrProbeBW && gain == 1 {
+		gain = 0.99 // a queue that has formed goes away with time
+	}
+	return gain * bw
+}
+
+func (b *bbrSender) burst() protocol.ByteCount {
+	return max(10*b.mss, protocol.ByteCount(b.pacingRate()*0.002))
+}
+
+func (b *bbrSender) available(now monotime.Time) protocol.ByteCount {
+	if b.budgetTime.IsZero() {
+		return b.burst()
+	}
+	d := now.Sub(b.budgetTime)
+	if d < 0 {
+		d = 0
+	}
+	return min(b.burst(), b.budget+protocol.ByteCount(b.pacingRate()*d.Seconds()))
+}
+
+func (b *bbrSender) HasPacingBudget(now monotime.Time) bool { return b.available(now) >= b.mss }
+
+func (b *bbrSender) TimeUntilSend(protocol.ByteCount) monotime.Time {
+	if b.budget >= b.mss {
+		return 0
+	}
+	// Several packets at once cost much less than one at a time.
+	want := min(4*b.mss, b.burst())
+	d := time.Duration(float64(want-b.budget) / b.pacingRate() * float64(time.Second))
+	return b.budgetTime.Add(max(protocol.MinPacingDelay, d))
+}
+
+func (b *bbrSender) CanSend(inFlight protocol.ByteCount) bool { return inFlight < b.cwnd }
+
+func (b *bbrSender) OnPacketSent(now monotime.Time, inFlight protocol.ByteCount, pn protocol.PacketNumber, size protocol.ByteCount, counted bool) {
+	left := b.available(now)
+	b.budget, b.budgetTime = max(0, left-size), now
+	if !counted {
+		return
+	}
+	if inFlight <= size { // nothing was on the way: a new interval
+		b.firstSent, b.deliveredTime = now, now
+		b.extraFrom = 0
+	}
+	b.inFlight = inFlight
+	b.sent.put(pn, sentPacket{pn: pn, size: size, at: now, delivered: b.delivered, deliveredTime: b.deliveredTime,
+		firstSent: b.firstSent, limited: b.appLimited > 0 && b.delivered <= b.appLimited})
+}
+
+// OnAppLimited tells that there is nothing to send though the window allows it: such
+// samples say less than the line can do. A short pause while the line is full does not
+// count: an application that writes piece by piece makes one after every piece.
+func (b *bbrSender) OnAppLimited(inFlight protocol.ByteCount) {
+	if b.state != bbrProbeRTT && b.minRTT > 0 && b.bandwidth() > 0 && inFlight >= b.target(0.75) {
+		return
+	}
+	b.appLimited = max(1, b.delivered+inFlight)
+}
+
+func (b *bbrSender) OnPacketAcked(pn protocol.PacketNumber, size, _ protocol.ByteCount, now monotime.Time) {
+	b.inFlight = max(0, b.inFlight-size)
+	b.delivered += size
+	b.deliveredTime = now
+	b.ackInRound += size
+	p, ok := b.sent.take(pn)
+	if !ok {
+		return
+	}
+	if p.delivered >= b.roundEnd {
+		b.endRound(p.limited)
+	}
+	b.updateRTT(now)
+	b.sample(p, now)
+	b.aggregate(size, now)
+	b.step(now)
+	b.updateWindow(size)
+}
+
+// endRound is called once in a round trip. With limited the application had too little to
+// send in it, which says nothing about the line.
+func (b *bbrSender) endRound(limited bool) {
+	lost := float64(b.lostInRound) / float64(max(1, b.lostInRound+b.ackInRound))
+	b.lostInRound, b.ackInRound = 0, 0
+	b.roundEnd = b.delivered
+	b.round++
+	if b.filled || b.state != bbrStartup || limited {
+		return
+	}
+	if lost > bbrStartupLoss && b.round > 4 {
+		b.filled = true
+		return
+	}
+	if bw := b.bandwidth(); bw >= b.fullBW*1.25 {
+		b.fullBW, b.fullBWCount = bw, 0
+	} else if b.fullBWCount++; b.fullBWCount >= 3 {
+		b.filled = true
+	}
+}
+
+func (b *bbrSender) sample(p sentPacket, now monotime.Time) {
+	b.firstSent = p.at
+	sending, acking := p.at.Sub(p.firstSent), now.Sub(p.deliveredTime)
+	d := max(sending, acking)
+	if d <= 0 || b.minRTT > 0 && d < b.minRTT/2 {
+		return
+	}
+	bw := float64(b.delivered-p.delivered) / d.Seconds()
+	if !p.limited || bw > b.bandwidth() {
+		b.bw.add(b.round, bw)
+	}
+}
+
+func (b *bbrSender) aggregate(size protocol.ByteCount, now monotime.Time) {
+	if b.extraFrom.IsZero() {
+		b.extraFrom, b.extraAcked = now, 0
+	}
+	expected := protocol.ByteCount(b.bandwidth() * now.Sub(b.extraFrom).Seconds())
+	if b.extraAcked <= expected {
+		b.extraFrom, b.extraAcked, expected = now, 0, 0
+	}
+	b.extraAcked += size
+	b.extra.add(b.round, float64(b.extraAcked-expected))
+}
+
+func (b *bbrSender) updateRTT(now monotime.Time) {
+	latest := b.rtt.LatestRTT()
+	expired := !b.minRTTAt.IsZero() && now.Sub(b.minRTTAt) > bbrMinRTTWindow
+	if latest > 0 && (b.minRTT == 0 || latest <= b.minRTT || expired) {
+		b.minRTT, b.minRTTAt = latest, now
+	}
+	if expired && b.state != bbrProbeRTT && b.filled && b.inFlight > b.target(0.75) {
+		b.state, b.pacingGain, b.probeDoneAt = bbrProbeRTT, 1, 0
+	}
+}
+
+// bdp is what fits into the line without a queue.
+func (b *bbrSender) bdp() float64 { return b.bandwidth() * b.minRTT.Seconds() }
+
+func (b *bbrSender) target(gain float64) protocol.ByteCount {
+	if b.minRTT == 0 || b.bandwidth() == 0 {
+		return bbrInitialWindow * b.mss
+	}
+	return max(bbrMinWindow*b.mss, protocol.ByteCount(gain*b.bdp())+3*b.mss)
+}
+
+func (b *bbrSender) step(now monotime.Time) {
+	switch b.state {
+	case bbrStartup:
+		if b.filled {
+			b.state, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrCwndGain
+		}
+	case bbrDrain:
+		if b.inFlight <= b.target(1) {
+			b.enterProbeBW(now)
+		}
+	case bbrProbeBW:
+		d := now.Sub(b.cycleAt)
+		next := d > b.minRTT
+		switch gain := bbrCycle[b.cycle]; {
+		case gain > 1:
+			next = next && (b.lostInRound > 0 || b.inFlight >= b.target(gain))
+			next = next || d > 3*b.minRTT
+		case gain < 1:
+			next = next || b.inFlight <= b.target(1)
+		}
+		if next {
+			b.cycle, b.cycleAt = (b.cycle+1)%len(bbrCycle), now
+			b.pacingGain = bbrCycle[b.cycle]
+		}
+	case bbrProbeRTT:
+		b.OnAppLimited(b.inFlight)
+		switch {
+		case b.probeDoneAt.IsZero():
+			if b.inFlight <= b.target(0.5) {
+				b.probeDoneAt = now.Add(bbrProbeRTTTime)
+			}
+		case now.After(b.probeDoneAt):
+			b.minRTTAt = now
+			b.enterProbeBW(now)
+		}
+	}
+}
+
+func (b *bbrSender) enterProbeBW(now monotime.Time) {
+	b.state, b.cwndGain = bbrProbeBW, bbrSteadyGain
+	b.cycle, b.cycleAt = 2+rand.IntN(len(bbrCycle)-2), now
+	b.pacingGain = bbrCycle[b.cycle]
+}
+
+func (b *bbrSender) updateWindow(acked protocol.ByteCount) {
+	want := b.target(b.cwndGain)
+	if b.filled {
+		want += min(protocol.ByteCount(b.extra.get()), b.target(0.5))
+		b.cwnd = min(b.cwnd+acked, want)
+	} else if b.cwnd < want || b.delivered < bbrInitialWindow*b.mss {
+		b.cwnd += acked
+	}
+	if b.state == bbrProbeRTT {
+		b.cwnd = min(b.cwnd, b.target(0.5))
+	}
+	b.cwnd = min(max(b.cwnd, bbrMinWindow*b.mss), protocol.MaxCongestionWindowPackets*b.mss)
+}
+
+func (b *bbrSender) OnCongestionEvent(pn protocol.PacketNumber, lost, _ protocol.ByteCount) {
+	b.inFlight = max(0, b.inFlight-lost)
+	b.lostInRound += lost
+	b.sent.take(pn)
+}
+
+func (b *bbrSender) OnRetransmissionTimeout(bool) {}
+func (b *bbrSender) MaybeExitSlowStart()          {}
+
+func (b *bbrSender) SetMaxDatagramSize(s protocol.ByteCount) {
+	if b.cwnd == bbrInitialWindow*b.mss {
+		b.cwnd = bbrInitialWindow * s
+	}
+	b.mss = s
+}
+
+func (b *bbrSender) InSlowStart() bool                       { return b.state == bbrStartup }
+func (b *bbrSender) InRecovery() bool                        { return false }
+func (b *bbrSender) GetCongestionWindow() protocol.ByteCount { return b.cwnd }
+
+type sentPacket struct {
+	pn                protocol.PacketNumber
+	size, delivered   protocol.ByteCount
+	at, deliveredTime monotime.Time
+	firstSent         monotime.Time
+	limited           bool
+}
+
+// packetRing holds packets on the way by their numbers.
+type packetRing struct{ items []sentPacket }
+
+func (r *packetRing) put(pn protocol.PacketNumber, p sentPacket) {
+	if len(r.items) == 0 {
+		r.items = make([]sentPacket, 256)
+		for i := range r.items {
+			r.items[i].pn = -1
+		}
+	}
+	for {
+		old := &r.items[int(pn)&(len(r.items)-1)]
+		if old.pn < 0 || len(r.items) >= 32768 {
+			*old = p
+			return
+		}
+		bigger := make([]sentPacket, 2*len(r.items)) // the place is taken by one still on the way
+		for i := range bigger {
+			bigger[i].pn = -1
+		}
+		for _, x := range r.items {
+			if x.pn >= 0 {
+				bigger[int(x.pn)&(len(bigger)-1)] = x
+			}
+		}
+		r.items = bigger
+	}
+}
+
+func (r *packetRing) take(pn protocol.PacketNumber) (sentPacket, bool) {
+	if len(r.items) == 0 {
+		return sentPacket{}, false
+	}
+	p := &r.items[int(pn)&(len(r.items)-1)]
+	if p.pn != pn {
+		return sentPacket{}, false
+	}
+	out := *p
+	p.pn = -1
+	return out, true
+}
+
+// maxFilter keeps the largest value of the last rounds.
+type maxFilter struct {
+	window int64
+	items  []maxItem // falling values of growing rounds
+}
+
+type maxItem struct {
+	round int64
+	value float64
+}
+
+func (f *maxFilter) add(round int64, value float64) {
+	for len(f.items) > 0 && f.items[len(f.items)-1].value <= value {
+		f.items = f.items[:len(f.items)-1]
+	}
+	f.items = append(f.items, maxItem{round, value})
+	n := 0
+	for f.items[n].round <= round-f.window {
+		n++
+	}
+	f.items = append(f.items[:0], f.items[n:]...)
+}
+
+func (f *maxFilter) get() float64 {
+	if len(f.items) == 0 {
+		return 0
+	}
+	return f.items[0].value
+}

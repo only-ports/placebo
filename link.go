@@ -14,6 +14,7 @@ const linkScheme = "placebo"
 type Link struct {
 	Title     string
 	Addresses []string // host:port of the same server, best first
+	QUIC      []string // host:port for HTTP/3, may be empty
 	Name      string   // in TLS
 	Key       Key
 	Pin       Pin    // the zero value means the usual check of the certificate
@@ -43,6 +44,12 @@ func ParseLink(text string) (Link, error) {
 			return Link{}, err
 		}
 		l.Addresses = append(l.Addresses, a)
+	}
+	for _, a := range q["h3"] {
+		if a, err = fullAddress(a); err != nil {
+			return Link{}, err
+		}
+		l.QUIC = append(l.QUIC, a)
 	}
 	if l.Name = q.Get("sni"); l.Name == "" {
 		l.Name = u.Hostname()
@@ -76,6 +83,9 @@ func (l Link) String() string {
 	}
 	if l.Browser != "" && l.Browser != BrowserAuto {
 		q.Set("fp", l.Browser)
+	}
+	if len(l.QUIC) > 0 {
+		q["h3"] = l.QUIC
 	}
 	u := url.URL{Scheme: linkScheme, User: url.User(l.Key.Encode()), Fragment: l.Title}
 	if len(l.Addresses) > 0 {

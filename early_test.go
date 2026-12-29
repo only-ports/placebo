@@ -150,7 +150,7 @@ func TestSlowAddressIsOvertaken(t *testing.T) {
 	if err := w.roundTrip(t, echoServer(t), 10); err != nil || time.Since(start) > 2*time.Second {
 		t.Errorf("%v after %v", err, time.Since(start))
 	}
-	if got := w.pool.addresses()[0]; got != w.cl.Addresses[1] {
+	if got := w.pool.addresses(false)[0]; got != w.cl.Addresses[1] {
 		t.Error("the silent address is still the first")
 	}
 }

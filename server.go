@@ -72,11 +72,14 @@ type Server struct {
 	tls   *tls.Config
 	decoy Key // checked when the key is not known, to take the same time
 
+	alternative atomic.Pointer[string] // where HTTP/3 is, nil without it
+
 	mu       sync.Mutex
 	access   map[keyID]Access
 	visitors map[*visitor]bool
 	flows    map[string]int       // open now, by Access.Name
 	named    map[streamName]*flow // those that can move
+	quic     []io.Closer
 }
 
 // NewServer checks the config.
@@ -144,7 +147,12 @@ func (s *Server) Close() error {
 	err := s.http.Close()
 	s.mu.Lock()
 	left := slices.Collect(maps.Keys(s.visitors))
+	listeners := s.quic
+	s.quic = nil
 	s.mu.Unlock()
+	for _, l := range listeners {
+		l.Close()
+	}
 	for _, v := range left {
 		v.Close()
 	}
@@ -182,10 +190,12 @@ func (s *Server) SetAccess(list []Access) error {
 	return nil
 }
 
-// visitor is a connection. It belongs to nobody until it shows a known key.
+// visitor is somebody who has opened a connection. It belongs to nobody until it shows a
+// known key.
 type visitor struct {
-	*batchConn
 	server  *Server
+	address string
+	hangUp  func() error
 	in, out atomic.Int64
 	once    sync.Once // for binding
 	binding []byte
@@ -197,45 +207,25 @@ type visitor struct {
 	name  string
 }
 
-type visitorListener struct {
-	net.Listener
-	server *Server
+// welcome adds a visitor to the list of those who are here.
+func (s *Server) welcome(address string, hangUp func() error) *visitor {
+	v := &visitor{server: s, address: address, hangUp: hangUp}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.visitors[v] = true
+	return v
 }
 
-func (l visitorListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	tune(c)
-	v := &visitor{batchConn: &batchConn{Conn: c}, server: l.server}
-	l.server.mu.Lock()
-	l.server.visitors[v] = true
-	l.server.mu.Unlock()
-	return &front{Conn: tls.Server(v, l.server.tls), server: l.server, visitor: v}, nil
-}
-
-func (v *visitor) Read(p []byte) (int, error) {
-	n, err := v.batchConn.Read(p)
-	v.in.Add(int64(n))
-	return n, err
-}
-
-func (v *visitor) Write(p []byte) (int, error) {
-	n, err := v.batchConn.Write(p)
-	v.out.Add(int64(n))
-	return n, err
-}
-
+// Close hangs up on a visitor.
 func (v *visitor) Close() error {
 	s := v.server
 	s.mu.Lock()
 	here := s.visitors[v]
 	delete(s.visitors, v)
 	s.mu.Unlock()
-	err := v.Conn.Close()
+	err := v.hangUp()
 	if here && v.known {
-		s.cfg.Event(Event{Kind: ClientLeft, Address: v.RemoteAddr().String(), Access: v.name, In: v.in.Load(), Out: v.out.Load()})
+		s.cfg.Event(Event{Kind: ClientLeft, Address: v.address, Access: v.name, In: v.in.Load(), Out: v.out.Load()})
 	}
 	return err
 }
@@ -249,6 +239,42 @@ func (v *visitor) bind(state *tls.ConnectionState) []byte {
 		}
 	})
 	return v.binding
+}
+
+// visitorConn is the connection of a visitor under TLS.
+type visitorConn struct {
+	*batchConn
+	visitor *visitor
+}
+
+func (c visitorConn) Read(p []byte) (int, error) {
+	n, err := c.batchConn.Read(p)
+	c.visitor.in.Add(int64(n))
+	return n, err
+}
+
+func (c visitorConn) Write(p []byte) (int, error) {
+	n, err := c.batchConn.Write(p)
+	c.visitor.out.Add(int64(n))
+	return n, err
+}
+
+func (c visitorConn) Close() error { return c.visitor.Close() }
+
+type visitorListener struct {
+	net.Listener
+	server *Server
+}
+
+func (l visitorListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tune(c)
+	v := l.server.welcome(c.RemoteAddr().String(), c.Close)
+	b := &batchConn{Conn: c}
+	return &front{Conn: tls.Server(visitorConn{b, v}, l.server.tls), server: l.server, visitor: v, batch: b}, nil
 }
 
 // identify checks who is asking. False means a stranger.
@@ -271,13 +297,18 @@ func (s *Server) identify(v *visitor, sealed sealedRequest) (Access, bool) {
 	}
 	s.mu.Unlock()
 	if joined {
-		s.cfg.Event(Event{Kind: ClientJoined, Address: v.RemoteAddr().String(), Access: a.Name})
+		s.cfg.Event(Event{Kind: ClientJoined, Address: v.address, Access: a.Name})
 	}
 	return a, still
 }
 
 // ServeHTTP is for the HTTP server inside. Use Serve. Whoever comes here is a stranger.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.cfg.Site.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h := s.alternative.Load(); h != nil {
+		w.Header().Set("Alt-Svc", *h) // like every site with HTTP/3 does
+	}
+	s.cfg.Site.ServeHTTP(w, r)
+}
 
 // serve does what somebody with a key asks for. respond sends the headers of the answer.
 func (s *Server) serve(ctx context.Context, p pipe, access Access, binding []byte, sealed sealedRequest, respond func(cookie string, end bool) error) {
@@ -319,7 +350,7 @@ func (s *Server) serve(ctx context.Context, p pipe, access Access, binding []byt
 	defer remote.Close()
 	if req.kind == kindUDP {
 		if answer(nil) {
-			relayDatagrams(&f.out, &f.in, remote, s.cfg.Tuning.FlowIdle, func() { f.Close() })
+			relayDatagrams(datagramsOf(f, p), remote, s.cfg.Tuning.FlowIdle, func() { f.Close() })
 			_ = f.CloseWrite()
 		}
 		return

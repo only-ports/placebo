@@ -16,6 +16,7 @@ import (
 // ClientConfig describes a server and how to reach it.
 type ClientConfig struct {
 	Addresses []string // host:port of the same server, best first
+	QUIC      []string // the same for HTTP/3, may be empty
 	Name      string   // in TLS
 	Key       Key
 	Pin       Pin            // the zero value means the usual check of the certificate
@@ -37,29 +38,30 @@ type ClientConfig struct {
 
 // ClientFrom returns the config for a link.
 func ClientFrom(l Link) ClientConfig {
-	return ClientConfig{Addresses: l.Addresses, Name: l.Name, Key: l.Key, Pin: l.Pin, Browser: l.Browser}
+	return ClientConfig{Addresses: l.Addresses, QUIC: l.QUIC, Name: l.Name, Key: l.Key, Pin: l.Pin, Browser: l.Browser}
 }
 
 // ClientTuning has internal numbers. Any version may change or drop them.
 type ClientTuning struct {
-	Connect time.Duration // TCP, and then TLS
-	Hurry   time.Duration // the next address is tried without waiting for this one to fail
-	Silence time.Duration // no answer to what we sent: ask with a ping
-	Ping    time.Duration // no answer to the ping: the connection is frozen
-	Penalty time.Duration // how long a frozen address is avoided
-	Idle    time.Duration // close a connection nobody uses
-	Spacing time.Duration // between extra connections
-	Tick    time.Duration // between looks at a connection
-	Pause   time.Duration // a stream silent for longer starts counting anew
-	Heavy   int64         // bytes without a pause that make a big transfer
-	Doubt   time.Duration // how long it waits for one that has to prove it is alive
-	Again   time.Duration // before the servers are tried once more, longer after every failure
+	Connect   time.Duration // TCP, and then TLS
+	Hurry     time.Duration // the next address is tried without waiting for this one to fail
+	HurryQUIC time.Duration // the same while HTTP/3 is being tried
+	Silence   time.Duration // no answer to what we sent: ask with a ping
+	Ping      time.Duration // no answer to the ping: the connection is frozen
+	Penalty   time.Duration // how long a frozen address is avoided
+	Idle      time.Duration // close a connection nobody uses
+	Spacing   time.Duration // between extra connections
+	Tick      time.Duration // between looks at a connection
+	Pause     time.Duration // a stream silent for longer starts counting anew
+	Heavy     int64         // bytes without a pause that make a big transfer
+	Doubt     time.Duration // how long it waits for one that has to prove it is alive
+	Again     time.Duration // before the servers are tried once more, longer after every failure
 }
 
 // DefaultClientTuning returns the numbers used without ClientConfig.Tuning.
 func DefaultClientTuning() ClientTuning {
 	return ClientTuning{
-		Connect: 5 * time.Second, Hurry: 1500 * time.Millisecond, Silence: 3 * time.Second, Ping: 3 * time.Second,
+		Connect: 5 * time.Second, Hurry: 1500 * time.Millisecond, HurryQUIC: 300 * time.Millisecond, Silence: 3 * time.Second, Ping: 3 * time.Second,
 		Penalty: 5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
 		Idle:    90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
 		Pause: 2 * time.Second, Heavy: 256 << 10, Doubt: time.Second,
@@ -79,7 +81,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if len(cfg.Addresses) == 0 {
 		return nil, errors.New("no address of the server")
 	}
-	for _, a := range cfg.Addresses {
+	for _, a := range slices.Concat(cfg.Addresses, cfg.QUIC) {
 		if _, _, err := net.SplitHostPort(a); err != nil {
 			return nil, err
 		}
@@ -115,7 +117,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		tuning = *cfg.Tuning
 	}
 	cfg.Tuning = &tuning
-	cfg.Addresses = slices.Clone(cfg.Addresses)
+	cfg.Addresses, cfg.QUIC = slices.Clone(cfg.Addresses), slices.Clone(cfg.QUIC)
 	return &Client{cfg: cfg, pool: newPool(cfg)}, nil
 }
 
@@ -318,7 +320,7 @@ func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request
 		c.pool.release(conn, m)
 		return nil, err
 	}
-	s := &stream{flow: newFlow(p), client: c, id: r.stream, meter: m, carrier: conn, local: conn.conn.LocalAddr()}
+	s := &stream{flow: newFlow(p), client: c, id: r.stream, meter: m, carrier: conn, local: conn.local}
 	s.in.count = s.count
 	s.out.count = s.count
 	answered, early := make(chan struct{}), make(chan bool, 1)

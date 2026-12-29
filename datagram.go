@@ -24,6 +24,28 @@ func (f *frameWriter) writeDatagram(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// datagramWay carries datagrams between a client and a server.
+type datagramWay interface {
+	writeDatagram([]byte) (int, error)
+	readDatagram([]byte) (int, error)
+	broken(Reason) error
+}
+
+// framedDatagrams go through a stream: nothing is lost, and nothing overtakes.
+type framedDatagrams struct {
+	*frameWriter
+	*frameReader
+}
+
+// datagramsOf returns the best way that a pipe has for datagrams.
+func datagramsOf(f *flow, p pipe) datagramWay {
+	framed := framedDatagrams{&f.out, &f.in}
+	if l, ok := p.(interface{ loose() looseDatagrams }); ok {
+		return newMixedDatagrams(framed, l.loose())
+	}
+	return framed
+}
+
 const (
 	udpIdle    = 2 * time.Minute // a flow without packets is over
 	staleAfter = time.Second
@@ -196,12 +218,12 @@ func (s *silence) end() {
 
 // relayDatagrams serves a flow on the side of the server until the client leaves or
 // both sides fall silent. giveUp must end a write to a client that does not read.
-func relayDatagrams(client *frameWriter, body *frameReader, remote net.Conn, limit time.Duration, giveUp func()) {
+func relayDatagrams(client datagramWay, remote net.Conn, limit time.Duration, giveUp func()) {
 	quiet := onSilence(limit, func() { remote.Close(); giveUp() })
 	defer quiet.end()
 	var broken atomic.Bool
 	read := func(p []byte) (int, error) {
-		n, err := body.readDatagram(p)
+		n, err := client.readDatagram(p)
 		if err != nil && !errors.Is(err, io.EOF) {
 			broken.Store(true)
 		}
@@ -233,9 +255,10 @@ func (c *Client) spliceUDP(ctx context.Context, app net.Conn, r request) error {
 	}
 	defer s.Close()
 	defer context.AfterFunc(ctx, func() { s.Close() })()
-	in := collect(s.in.readDatagram, quiet.broken)
+	way := datagramsOf(s.flow, s.pipes[0])
+	in := collect(way.readDatagram, quiet.broken)
 	go func() {
-		_, _ = out.deliver(s.out.writeDatagram)
+		_, _ = out.deliver(way.writeDatagram)
 		s.Close()
 	}()
 	answers, err := in.deliver(app.Write)

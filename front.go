@@ -22,6 +22,7 @@ type front struct {
 	*tls.Conn
 	server  *Server
 	visitor *visitor
+	batch   *batchConn
 
 	// Used by the reader only.
 	buf   []byte
@@ -245,7 +246,7 @@ func (s *Server) ours(v *visitor, fields []hpack.HeaderField) bool {
 // serveOurs goes on with a connection of a client that has a key.
 func (s *Server) serveOurs(f *front) {
 	v := f.visitor
-	h := newH2Conn(f.Conn, v.batchConn, false, serverWindows)
+	h := newH2Conn(f.Conn, f.batch, false, serverWindows)
 	for _, p := range f.settings {
 		if err := h.gotSettings(p); err != nil {
 			h.fail(err)
@@ -305,7 +306,7 @@ func (s *Server) showSite(ctx context.Context, v *visitor, st *h2Stream, fields 
 	defer st.cancel()
 	state := v.state
 	r := (&http.Request{Proto: "HTTP/2.0", ProtoMajor: 2, Header: http.Header{}, Body: io.NopCloser(&frameless{st: st}), ContentLength: -1,
-		RemoteAddr: v.RemoteAddr().String(), TLS: &state}).WithContext(ctx)
+		RemoteAddr: v.address, TLS: &state}).WithContext(ctx)
 	for _, f := range fields {
 		switch f.Name {
 		case ":method":
@@ -328,7 +329,7 @@ func (s *Server) showSite(ctx context.Context, v *visitor, st *h2Stream, fields 
 		r.ContentLength = n
 	}
 	w := &siteWriter{st: st, header: http.Header{}}
-	s.cfg.Site.ServeHTTP(w, r)
+	s.ServeHTTP(w, r)
 	w.WriteHeader(http.StatusOK)
 	_ = st.CloseWrite()
 }

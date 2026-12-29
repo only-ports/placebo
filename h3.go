@@ -1,0 +1,390 @@
+package placebo
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2/hpack"
+
+	quic "github.com/only-ports/placebo/internal/uquic"
+	"github.com/only-ports/placebo/internal/uquic/http3"
+)
+
+// HTTP/3 carries everything but big transfers: a lost packet stops only the stream it
+// belongs to, and datagrams are not repeated at all. Big transfers cost several times
+// more there than in TCP, where the kernel does the work.
+
+// ServeQUIC does for HTTP/3 what Serve does for the usual HTTPS. The socket should have
+// the same port number.
+func (s *Server) ServeQUIC(c net.PacketConn) error {
+	tuning := s.cfg.Tuning
+	h := &http3.Server{Handler: http.HandlerFunc(s.serveH3), TLSConfig: quicTLS(s.tls), EnableDatagrams: true, IdleTimeout: tuning.Idle,
+		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, MaxIncomingStreams: int64(tuning.Streams), EnableDatagrams: true,
+			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 4, MaxStreamReceiveWindow: uint64(serverWindows.stream),
+			InitialConnectionReceiveWindow: uint64(serverWindows.conn) / 4, MaxConnectionReceiveWindow: uint64(serverWindows.conn)},
+		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
+			v := s.welcome(q.RemoteAddr().String(), func() error { return q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
+			state := q.ConnectionState().TLS
+			v.binding, _ = state.ExportKeyingMaterial(bindingLabel, nil, bindingSize)
+			context.AfterFunc(q.Context(), func() { v.Close() })
+			return context.WithValue(ctx, visitorKey{}, v)
+		}}
+	if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
+		value := `h3=":` + strconv.Itoa(a.Port) + `"; ma=2592000`
+		s.alternative.Store(&value)
+	}
+	s.mu.Lock()
+	s.quic = append(s.quic, h, c)
+	s.mu.Unlock()
+	return h.Serve(c)
+}
+
+type visitorKey struct{}
+
+// quicTLS makes a config of the usual one: QUIC has a TLS of its own here.
+func quicTLS(c *tls.Config) *utls.Config {
+	convert := func(cert *tls.Certificate) *utls.Certificate {
+		return &utls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey, OCSPStaple: cert.OCSPStaple,
+			SignedCertificateTimestamps: cert.SignedCertificateTimestamps, Leaf: cert.Leaf}
+	}
+	out := &utls.Config{MinVersion: utls.VersionTLS13, NextProtos: []string{http3.NextProtoH3}}
+	for i := range c.Certificates {
+		out.Certificates = append(out.Certificates, *convert(&c.Certificates[i]))
+	}
+	if get := c.GetCertificate; get != nil {
+		out.GetCertificate = func(h *utls.ClientHelloInfo) (*utls.Certificate, error) {
+			hello := &tls.ClientHelloInfo{CipherSuites: h.CipherSuites, ServerName: h.ServerName, SupportedPoints: h.SupportedPoints,
+				SupportedProtos: h.SupportedProtos, SupportedVersions: h.SupportedVersions, Conn: h.Conn}
+			for _, x := range h.SupportedCurves {
+				hello.SupportedCurves = append(hello.SupportedCurves, tls.CurveID(x))
+			}
+			for _, x := range h.SignatureSchemes {
+				hello.SignatureSchemes = append(hello.SignatureSchemes, tls.SignatureScheme(x))
+			}
+			cert, err := get(hello)
+			if err != nil || cert == nil {
+				return nil, err
+			}
+			return convert(cert), nil
+		}
+	}
+	return out
+}
+
+// serveH3 answers a request that came by HTTP/3.
+func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
+	v, _ := r.Context().Value(visitorKey{}).(*visitor)
+	streamer, ok := w.(http3.HTTPStreamer)
+	if v == nil || v.binding == nil || !ok || r.Method != http.MethodPost {
+		s.ServeHTTP(w, r)
+		return
+	}
+	fields := []hpack.HeaderField{{Name: ":method", Value: r.Method}}
+	for _, value := range r.Header["Cookie"] {
+		fields = append(fields, hpack.HeaderField{Name: "cookie", Value: value})
+	}
+	sealed, ok := sealedIn(fields)
+	var access Access
+	if ok {
+		access, ok = s.identify(v, sealed)
+	}
+	if !ok {
+		s.ServeHTTP(w, r)
+		return
+	}
+	p := &h3Pipe{}
+	var once sync.Once
+	defer p.cancel()
+	s.serve(r.Context(), p, access, v.binding, sealed, func(cookie string, end bool) error {
+		w.Header().Set("Content-Type", answerType)
+		w.Header().Set("Set-Cookie", cookie)
+		w.WriteHeader(http.StatusOK)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return err
+		}
+		once.Do(func() { p.start(streamer.HTTPStream()) })
+		if end {
+			return p.CloseWrite()
+		}
+		return nil
+	})
+}
+
+// h3Stream is a stream of either side.
+type h3Stream interface {
+	io.ReadWriteCloser
+	looseDatagrams
+	CancelRead(quic.StreamErrorCode)
+	CancelWrite(quic.StreamErrorCode)
+}
+
+type h3Pipe struct {
+	ioPipe
+	s        h3Stream
+	finished atomic.Bool
+}
+
+func (p *h3Pipe) start(s h3Stream) {
+	p.s = s
+	p.ioPipe = ioPipe{r: s, w: s}
+}
+
+func (p *h3Pipe) CloseWrite() error {
+	if p.finished.Swap(true) {
+		return nil
+	}
+	return p.s.Close()
+}
+
+// cancel ends the stream. What was sent before CloseWrite still arrives.
+func (p *h3Pipe) cancel() {
+	if p.s == nil {
+		return
+	}
+	p.s.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
+	if !p.finished.Swap(true) {
+		p.s.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	}
+}
+
+func (p *h3Pipe) loose() looseDatagrams { return p.s }
+
+// looseDatagrams may be lost or change places.
+type looseDatagrams interface {
+	SendDatagram([]byte) error
+	ReceiveDatagram(context.Context) ([]byte, error)
+}
+
+// mixedDatagrams go loose if they are small enough and through the stream otherwise.
+type mixedDatagrams struct {
+	framedDatagrams
+	loose looseDatagrams
+	in    chan []byte
+	over  chan struct{} // closed when the stream has ended
+	err   error         // why
+}
+
+func newMixedDatagrams(framed framedDatagrams, loose looseDatagrams) *mixedDatagrams {
+	m := &mixedDatagrams{framedDatagrams: framed, loose: loose, in: make(chan []byte, 64), over: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		defer cancel()
+		defer close(m.over)
+		b := make([]byte, maxFrameData)
+		for {
+			n, err := framed.readDatagram(b)
+			if err != nil {
+				m.err = err
+				return
+			}
+			m.in <- append([]byte(nil), b[:n]...)
+		}
+	}()
+	go func() {
+		for {
+			p, err := loose.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case m.in <- p:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return m
+}
+
+func (m *mixedDatagrams) readDatagram(p []byte) (int, error) {
+	select {
+	case d := <-m.in:
+		return copy(p, d), nil
+	default:
+	}
+	select {
+	case d := <-m.in:
+		return copy(p, d), nil
+	case <-m.over:
+		return 0, m.err
+	}
+}
+
+func (m *mixedDatagrams) writeDatagram(p []byte) (int, error) {
+	err := m.loose.SendDatagram(p)
+	var large *quic.DatagramTooLargeError
+	if errors.As(err, &large) {
+		return m.framedDatagrams.writeDatagram(p)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// h3Way is a connection of a client.
+type h3Way struct {
+	quic    *quic.Conn
+	http    *http3.ClientConn
+	watch   *watch
+	browser browser
+	name    string
+	asked   atomic.Bool
+	free    func()
+}
+
+func (w *h3Way) canOpen() bool { return w.quic.Context().Err() == nil }
+func (w *h3Way) over() bool    { return w.quic.Context().Err() != nil }
+
+func (w *h3Way) Close() error {
+	defer w.free()
+	return w.quic.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+}
+
+// ping makes the server send something.
+func (w *h3Way) ping(ctx context.Context) error {
+	before := w.watch.in.Load()
+	w.quic.Ping()
+	for tick := time.NewTicker(10 * time.Millisecond); ; {
+		select {
+		case <-tick.C:
+			if w.watch.in.Load() != before {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.quic.Context().Done():
+			return context.Cause(w.quic.Context())
+		}
+	}
+}
+
+func (w *h3Way) open(cookie string) (asked, error) {
+	ctx, cancel := context.WithTimeout(w.quic.Context(), 5*time.Second)
+	defer cancel()
+	s, err := w.http.OpenRequestStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r := (&http.Request{Method: http.MethodPost, Header: http.Header{}, Body: http.NoBody}).WithContext(context.Background())
+	first := !w.asked.Swap(true) // browsers do not repeat themselves, they refer to what they have said
+	for _, f := range w.browser.request(w.name, cookie) {
+		if f.Name[0] != ':' && (first || f.Name == "cookie") {
+			r.Header.Add(f.Name, f.Value)
+		}
+	}
+	r.URL = &url.URL{Scheme: "https", Host: w.name, Path: "/"}
+	r.Host = w.name
+	if err := s.SendRequestHeader(r); err != nil {
+		return nil, err
+	}
+	p := &h3Asked{stream: s}
+	p.start(s)
+	return p, nil
+}
+
+type h3Asked struct {
+	h3Pipe
+	stream *http3.RequestStream
+}
+
+func (p *h3Asked) later() {}
+
+func (p *h3Asked) wait(ctx context.Context) ([]hpack.HeaderField, error) {
+	stop := context.AfterFunc(ctx, func() { _ = p.stream.SetReadDeadline(time.Now()) })
+	r, err := p.stream.ReadResponse()
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, err
+	}
+	var fields []hpack.HeaderField
+	for _, v := range r.Header["Set-Cookie"] {
+		fields = append(fields, hpack.HeaderField{Name: "set-cookie", Value: v})
+	}
+	return fields, nil
+}
+
+// watchedPackets is the socket of a client.
+type watchedPackets struct {
+	net.Conn // connected to the server
+	watch    *watch
+}
+
+func (c *watchedPackets) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.watch.got(n)
+	}
+	return n, c.Conn.RemoteAddr(), err
+}
+
+func (c *watchedPackets) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.watch.sent(len(p))
+	return c.Conn.Write(p)
+}
+
+// openQUIC opens a connection by HTTP/3.
+func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, p.t.Connect)
+	defer cancel()
+	raw, err := p.cfg.Dial(ctx, "udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if u, ok := raw.(*net.UDPConn); ok { // the usual sizes hold a few milliseconds of a fast line
+		_ = u.SetReadBuffer(4 << 20)
+		_ = u.SetWriteBuffer(1 << 20)
+	}
+	w := &watch{}
+	packets := &watchedPackets{raw, w}
+	spec, err := quicSpec()
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	t := &quic.UTransport{Transport: &quic.Transport{Conn: packets}, QUICSpec: &spec}
+	free := func() { t.Close(); raw.Close() }
+	c := p.tlsConfig()
+	c.NextProtos = []string{http3.NextProtoH3}
+	q, err := t.Dial(ctx, raw.RemoteAddr(), c, &quic.Config{MaxIdleTimeout: 30 * time.Second, HandshakeIdleTimeout: p.t.Connect, EnableDatagrams: true,
+		InitialStreamReceiveWindow: 6 << 20, MaxStreamReceiveWindow: 6 << 20, InitialConnectionReceiveWindow: 15 << 20, MaxConnectionReceiveWindow: 15 << 20})
+	if err != nil {
+		free()
+		var wrong *utls.CertificateVerificationError
+		if errors.As(err, &wrong) {
+			err = because(ReasonCertificate, wrong.Err)
+		}
+		return nil, err
+	}
+	state := q.ConnectionState().TLS
+	binding, err := state.ExportKeyingMaterial(bindingLabel, nil, bindingSize)
+	if err != nil {
+		free()
+		return nil, err
+	}
+	h := (&http3.Transport{EnableDatagrams: true, DisableCompression: true}).NewClientConn(q)
+	way := &h3Way{quic: q, http: h, watch: w, browser: builtinBrowsers[0], name: p.cfg.Name, free: sync.OnceFunc(free)}
+	return p.opened(&carrier{addr: quicPrefix + addr, browser: BrowserChrome, watch: w, local: raw.LocalAddr(), hangUp: way.Close, way: way, binding: binding}, start), nil
+}
+
+// quicSpec returns how Chrome opens a connection.
+func quicSpec() (quic.QUICSpec, error) { return quic.QUICID2Spec(quic.QUICChrome_146) }
+
+// quicPrefix tells an address for HTTP/3 from one for the usual HTTPS.
+const quicPrefix = "quic:"

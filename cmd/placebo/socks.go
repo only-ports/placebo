@@ -40,6 +40,7 @@ const (
 // proxy gives applications a SOCKS5 server.
 type proxy struct {
 	client  *placebo.Client
+	early   []string // ports where applications speak first
 	problem func(error)
 
 	mu       sync.Mutex
@@ -194,9 +195,9 @@ func (p *proxy) handle(ctx context.Context, c net.Conn) {
 }
 
 func (p *proxy) connect(ctx context.Context, c net.Conn, target string) {
-	// On the port of HTTPS applications speak first. Saying yes before the server has
-	// answered lets their handshake go out together with the request.
-	if _, port, _ := net.SplitHostPort(target); port == "443" {
+	// Saying yes before the server has answered lets a TLS handshake of the application go
+	// out together with the request.
+	if _, port, _ := net.SplitHostPort(target); slices.Contains(p.early, port) {
 		reply(c, socksOK, nowhere)
 		if err := p.client.Splice(ctx, c, "tcp", target); err != nil {
 			p.report(err)

@@ -166,9 +166,9 @@ func TestFailedExtraKeepsDownload(t *testing.T) {
 	w.download(t, endless(t))
 	w.wait(t, "another try", func() bool { return w.paths[0].conns.Load() >= 2 })
 	time.Sleep(100 * time.Millisecond)
-	before := working.conn.in.Load()
+	before := working.watch.in.Load()
 	time.Sleep(300 * time.Millisecond)
-	if working.conn.in.Load()-before < 1<<20 {
+	if working.watch.in.Load()-before < 1<<20 {
 		t.Error("the download was cut")
 	}
 	w.pool.mu.Lock()

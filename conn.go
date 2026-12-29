@@ -19,6 +19,7 @@ func (e endpoint) String() string  { return e.address }
 type conn struct {
 	s      *stream
 	udp    bool
+	way    datagramWay // only for UDP
 	remote net.Addr
 
 	reading  sync.Mutex  // one reader at a time
@@ -51,6 +52,9 @@ func newConn(s *stream, r request) *conn {
 	c := &conn{s: s, udp: r.kind == kindUDP, remote: endpoint{r.network(), r.address()},
 		pending: make(chan result, 1), closed: make(chan struct{})}
 	c.linger.Store(int64(closeLinger))
+	if c.udp {
+		c.way = datagramsOf(s.flow, s.pipes[0])
+	}
 	return c
 }
 
@@ -154,7 +158,7 @@ func (c *conn) fill() error {
 		go func() {
 			read := c.s.in.Read
 			if c.udp {
-				read = c.s.in.readDatagram
+				read = c.way.readDatagram
 			}
 			n, err := read(c.buf)
 			c.pending <- result{n, err}
@@ -196,7 +200,7 @@ func (c *conn) Write(p []byte) (int, error) {
 	}()
 	write := c.s.out.Write
 	if c.udp {
-		write = c.s.out.writeDatagram
+		write = c.way.writeDatagram
 	}
 	n, err := write(p)
 	switch {

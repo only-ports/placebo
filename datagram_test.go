@@ -127,7 +127,7 @@ func TestRelayGivesUp(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		relayDatagrams(framesTo(client), framesFrom(body), far, 50*time.Millisecond, func() { client.Close() })
+		relayDatagrams(framedDatagrams{framesTo(client), framesFrom(body)}, far, 50*time.Millisecond, func() { client.Close() })
 	}()
 	_, _ = near.Write([]byte("x"))
 	select {
@@ -153,7 +153,7 @@ func TestNothingAfterRelay(t *testing.T) {
 		go func() { _, _ = io.Copy(io.Discard, near) }()
 		time.AfterFunc(2*time.Millisecond, func() { near.Close() })
 		var over atomic.Bool
-		relayDatagrams(framesTo(io.Discard), framesFrom(body), far, 5*time.Millisecond, func() {
+		relayDatagrams(framedDatagrams{framesTo(io.Discard), framesFrom(body)}, far, 5*time.Millisecond, func() {
 			if over.Load() {
 				late.Store(true)
 			}

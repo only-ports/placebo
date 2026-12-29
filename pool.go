@@ -6,7 +6,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,36 +47,50 @@ type asked interface {
 	later()                                            // it is a big transfer, others go first
 }
 
-// watchedConn remembers since when the other side owes us an answer.
-type watchedConn struct {
-	*batchConn
+// watch remembers since when the other side owes us an answer.
+type watch struct {
 	waiting atomic.Int64 // unix nanoseconds of the first unanswered write
 	heard   atomic.Int64 // and of the last read
 	in, out atomic.Int64
 }
 
+func (w *watch) got(n int) {
+	w.waiting.Store(0)
+	w.heard.Store(time.Now().UnixNano())
+	w.in.Add(int64(n))
+}
+
+func (w *watch) sent(n int) {
+	w.waiting.CompareAndSwap(0, time.Now().UnixNano())
+	w.out.Add(int64(n))
+}
+
+// watchedConn is a TCP connection under TLS.
+type watchedConn struct {
+	*batchConn
+	watch *watch
+}
+
 func (c *watchedConn) Read(p []byte) (int, error) {
 	n, err := c.batchConn.Read(p)
 	if n > 0 {
-		c.waiting.Store(0)
-		c.heard.Store(time.Now().UnixNano())
-		c.in.Add(int64(n))
+		c.watch.got(n)
 	}
 	return n, err
 }
 
 func (c *watchedConn) Write(p []byte) (int, error) {
-	c.waiting.CompareAndSwap(0, time.Now().UnixNano())
-	n, err := c.batchConn.Write(p)
-	c.out.Add(int64(n))
-	return n, err
+	c.watch.sent(len(p))
+	return c.batchConn.Write(p)
 }
 
 // carrier is one HTTPS connection that carries many streams.
 type carrier struct {
 	addr    string
 	browser string // its family
-	conn    *watchedConn
+	watch   *watch
+	local   net.Addr
+	hangUp  func() error
 	way     way
 	binding []byte // ties signatures to this connection
 	bulk    bool   // for big transfers, the rest goes through the other one
@@ -82,10 +98,10 @@ type carrier struct {
 	// Guarded by pool.mu.
 	streams map[*meter]bool // open now
 	freeAt  time.Time       // when the last stream ended
-	seen    time.Time       // the last look of watch, by the wall clock
+	seen    time.Time       // the last look, by the wall clock
 	doubt   chan struct{}   // not nil: gets no streams until it answers a ping; closed when it is clear
 
-	ask chan struct{} // makes watch look at once
+	ask chan struct{} // makes look not wait
 }
 
 // pool keeps the connections of a client: opens them, finds the frozen ones and
@@ -147,19 +163,14 @@ func (p *pool) forget(c *carrier) {
 	n := len(p.carriers)
 	p.carriers = slices.DeleteFunc(p.carriers, func(x *carrier) bool { return x == c })
 	if len(p.carriers) < n {
-		p.doneIn.Add(c.conn.in.Load())
-		p.doneOut.Add(c.conn.out.Load())
+		p.doneIn.Add(c.watch.in.Load())
+		p.doneOut.Add(c.watch.out.Load())
 	}
 	c.settled()
 	c.close()
 }
 
-func (c *carrier) close() {
-	if c.way != nil {
-		c.way.Close()
-	}
-	c.conn.Close()
-}
+func (c *carrier) close() { _ = c.hangUp() }
 
 // suspect stops giving streams to a connection until it answers; p.mu is held.
 func (c *carrier) suspect() {
@@ -261,8 +272,8 @@ func (p *pool) status() Status {
 	for _, c := range p.carriers {
 		st.Address, st.Browser = c.addr, c.browser
 		st.Streams += len(c.streams)
-		st.In += c.conn.in.Load()
-		st.Out += c.conn.out.Load()
+		st.In += c.watch.in.Load()
+		st.Out += c.watch.out.Load()
 	}
 	return st
 }
@@ -291,6 +302,9 @@ func (p *pool) tlsConfig() *utls.Config {
 }
 
 func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, error) {
+	if at, ok := strings.CutPrefix(addr, quicPrefix); ok {
+		return p.openQUIC(ctx, at)
+	}
 	start := time.Now()
 	dctx, cancel := context.WithTimeout(ctx, p.t.Connect)
 	raw, err := p.cfg.Dial(dctx, "tcp", addr)
@@ -299,7 +313,7 @@ func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, erro
 		return nil, err
 	}
 	tune(raw)
-	w := &watchedConn{batchConn: &batchConn{Conn: raw}}
+	w := &watchedConn{&batchConn{Conn: raw}, &watch{}}
 	browser := p.browser()
 	c, err := p.handshake(ctx, w, browser)
 	if err != nil {
@@ -310,13 +324,18 @@ func (p *pool) open(ctx context.Context, addr string, bulk bool) (*carrier, erro
 		}
 		return nil, err
 	}
+	c.addr, c.browser, c.watch, c.local, c.bulk = addr, browser.Family, w.watch, raw.LocalAddr(), bulk
+	return p.opened(c, start), nil
+}
+
+// opened makes a new connection ready for streams.
+func (p *pool) opened(c *carrier, start time.Time) *carrier {
 	took := time.Since(start)
 	p.lastOpen.Store(int64(took))
-	p.event(Event{Kind: Connected, Address: addr, Browser: browser.Family, Took: took})
-	c.addr, c.browser, c.conn, c.bulk = addr, browser.Family, w, bulk
+	p.event(Event{Kind: Connected, Address: c.addr, Browser: c.browser, Took: took})
 	c.freeAt, c.seen = time.Now(), wallClock()
 	c.streams, c.ask = map[*meter]bool{}, make(chan struct{}, 1)
-	return c, nil
+	return c
 }
 
 func (p *pool) handshake(ctx context.Context, w *watchedConn, browser browser) (*carrier, error) {
@@ -346,20 +365,35 @@ func (p *pool) handshake(ctx context.Context, w *watchedConn, browser browser) (
 		return nil, err
 	}
 	go h.run(nil)
-	return &carrier{way: &h2Way{h, browser, p.cfg.Name}, binding: binding}, nil
+	return &carrier{way: &h2Way{h, browser, p.cfg.Name}, hangUp: h.Close, binding: binding}, nil
 }
 
 // addresses returns servers in order of preference, avoided ones last.
-func (p *pool) addresses() []string {
+func (p *pool) addresses(bulk bool) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	out := slices.Clone(p.cfg.Addresses)
+	var out []string
+	if !bulk { // big transfers go by TCP
+		for _, a := range p.cfg.QUIC {
+			out = append(out, quicPrefix+a)
+		}
+	}
+	out = append(out, p.cfg.Addresses...)
 	slices.SortStableFunc(out, func(a, b string) int {
 		left := func(s string) time.Duration { return max(0, p.avoid[s].Sub(now)) }
 		return int(left(a)/time.Millisecond) - int(left(b)/time.Millisecond)
 	})
 	return out
+}
+
+// hurry is how long to wait for those that are being tried. Networks that do not let QUIC
+// through are common, and a browser does not give it much time either.
+func (p *pool) hurry(running []string) time.Duration {
+	if len(running) > 0 && strings.HasPrefix(running[len(running)-1], quicPrefix) {
+		return p.t.HurryQUIC
+	}
+	return p.t.Hurry
 }
 
 var errMoved = errors.New("the device moved to another network")
@@ -379,7 +413,7 @@ func (p *pool) connect(bulk bool) error {
 		c    *carrier
 		err  error
 	}
-	left, running, done := p.addresses(), []string{}, make(chan attempt)
+	left, running, done := p.addresses(bulk), []string{}, make(chan attempt)
 	start := func() {
 		addr := left[0]
 		left, running = left[1:], append(running, addr)
@@ -402,7 +436,7 @@ func (p *pool) connect(bulk bool) error {
 	for {
 		var hurry <-chan time.Time
 		if len(left) > 0 && !p.avoided(left[0]) {
-			hurry = time.After(p.t.Hurry)
+			hurry = time.After(p.hurry(running))
 		}
 		var a attempt
 		select {
@@ -431,7 +465,7 @@ func (p *pool) connect(bulk bool) error {
 				return nil
 			}
 			p.carriers = append(p.carriers, a.c)
-			go p.watch(a.c)
+			go p.look(a.c)
 			return nil
 		}
 		if network.Err() != nil {
@@ -480,7 +514,7 @@ func (p *pool) markBad(addr string) (frozen bool) {
 	for _, c := range p.carriers {
 		switch {
 		case c.addr != addr:
-		case time.Since(time.Unix(0, c.conn.heard.Load())) < p.t.Silence:
+		case time.Since(time.Unix(0, c.watch.heard.Load())) < p.t.Silence:
 			frozen = false
 		default:
 			c.suspect()
@@ -500,7 +534,7 @@ func (p *pool) drop(c *carrier) {
 	p.forget(c)
 }
 
-// sleepGap is a pause between two looks of watch that means the device slept.
+// sleepGap is a pause between two looks that means the device slept.
 const sleepGap = 5 * time.Second
 
 // wallClock goes on while the device sleeps, the usual one stops.
@@ -510,13 +544,13 @@ func wallClock() time.Time { return time.Now().Round(0) }
 // Such connections are often dead, and it is quicker to ask than to wait.
 func (p *pool) slept(c *carrier) {
 	if wallClock().Sub(c.seen) > p.t.Tick+p.t.Silence+p.t.Ping+sleepGap {
-		c.conn.waiting.Store(0) // the silence was ours
+		c.watch.waiting.Store(0) // the silence was ours
 		c.suspect()
 	}
 }
 
-// watch notices a freeze: we sent something and hear nothing, not even a pong.
-func (p *pool) watch(c *carrier) {
+// look notices a freeze: we sent something and hear nothing, not even a pong.
+func (p *pool) look(c *carrier) {
 	tick := time.NewTicker(p.t.Tick)
 	defer tick.Stop()
 	for {
@@ -544,7 +578,7 @@ func (p *pool) watch(c *carrier) {
 			p.event(c.farewell(Idle, nil))
 			return
 		}
-		since := c.conn.waiting.Load()
+		since := c.watch.waiting.Load()
 		if !doubt && (since == 0 || time.Since(time.Unix(0, since)) < p.t.Silence) {
 			continue
 		}
@@ -552,14 +586,14 @@ func (p *pool) watch(c *carrier) {
 		if doubt { // nobody waits for it, and the network may need a moment after sleep
 			limit += p.t.Silence
 		}
-		before := c.conn.in.Load()
+		before := c.watch.in.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		err := c.way.ping(ctx)
 		cancel()
 		p.mu.Lock()
 		p.slept(c) // while it waited for the pong
 		doubt = c.doubt != nil
-		if err == nil || c.conn.in.Load() != before {
+		if err == nil || c.watch.in.Load() != before {
 			c.settled()
 			p.mu.Unlock()
 			continue
@@ -583,7 +617,7 @@ func (p *pool) watch(c *carrier) {
 
 // farewell is an event about a connection that is gone.
 func (c *carrier) farewell(kind EventKind, err error) Event {
-	return Event{Kind: kind, Address: c.addr, Browser: c.browser, In: c.conn.in.Load(), Out: c.conn.out.Load(), Err: err}
+	return Event{Kind: kind, Address: c.addr, Browser: c.browser, In: c.watch.in.Load(), Out: c.watch.out.Load(), Err: err}
 }
 
 // take returns a connection for one more stream and opens the first one or an
