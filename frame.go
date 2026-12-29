@@ -70,10 +70,10 @@ type frameWriter struct {
 	count func(int) // of data that has gone, may be nil
 	after func()    // called when the first stream has nothing more to carry, may be nil
 
-	total   int   // bytes of data that have gone
-	overlap int   // how much the old stream should still carry after a change
-	tail    *tail // which does that, may be nil
-	left    int   // bytes to go there
+	total   int     // bytes of data that have gone
+	overlap overlap // what the old stream should still carry after a change
+	tail    *tail   // which does that, may be nil
+	left    int     // bytes to go there
 
 	mu       sync.Mutex // for changing to and tail, and for
 	finished bool
@@ -93,10 +93,10 @@ func (f *frameWriter) followLocked() error {
 		old := f.to
 		var t *tail
 		if f.total >= overlapFrom {
-			f.left = reserveOverlap(f.overlap)
+			f.left = f.overlap.begin()
 		}
 		if f.left > 0 {
-			t = newTail(old, f.left, f.after)
+			t = newTail(old, f.overlap, f.after)
 		} else {
 			if err := f.whole(kindControl, []byte{controlMoved}); err != nil {
 				return err

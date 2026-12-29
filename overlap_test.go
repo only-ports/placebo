@@ -31,7 +31,7 @@ func TestOverlap(t *testing.T) {
 		r1, w1 := io.Pipe()
 		r2, w2 := io.Pipe()
 		first, second := &ioPipe{r1, slowWriter{w1}, func() {}}, &ioPipe{r2, w2, func() {}}
-		w := &frameWriter{to: first, move: make(chan sender, 1), overlap: c.overlap}
+		w := &frameWriter{to: first, move: make(chan sender, 1), overlap: overlap{c.overlap, r1}}
 		r := &frameReader{from: first, move: make(chan source, 1), mayMove: func() bool { return true }}
 		r.move <- second
 		go func() {

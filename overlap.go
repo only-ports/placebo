@@ -2,47 +2,51 @@ package placebo
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 // A new TCP connection needs some round trips to get up to speed. When a big transfer
 // moves to one, the old stream goes on at full speed with what comes next, while the new
 // one begins with what comes after that. The receiver reads the old one to its end first,
-// so nothing gets mixed up, and nobody notices the change.
+// so nothing gets mixed up, and nobody notices the change. One at a time in a connection is
+// enough: while it moves, the others keep the line full.
 const (
 	overlapRounds = 4       // round trips, then the new one does the most of it
-	overlapMost   = 8 << 20 // bytes of all streams together, they wait in memory
-	overlapLeast  = 256 << 10
+	overlapMost   = 8 << 20 // bytes, they wait in memory
 	overlapFrom   = 1 << 20 // bytes that a direction has sent before, or there is nothing to keep up
 )
 
-// overlapFor returns how much the old pipe should still carry.
-func overlapFor(p pipe) int {
+// overlap is what an old pipe should still carry.
+type overlap struct {
+	size int
+	line any // the connection of the pipe
+}
+
+var overlapping sync.Map // of the connections where one goes on
+
+func overlapFor(p pipe) overlap {
 	l, ok := p.(interface {
-		line() (float64, time.Duration)
+		line() (conn any, speed float64, rtt time.Duration)
 	})
 	if !ok {
+		return overlap{}
+	}
+	conn, speed, rtt := l.line()
+	return overlap{min(int(speed*rtt.Seconds()*overlapRounds), overlapMost), conn}
+}
+
+// begin returns how much it is, which is nothing while another one goes on there.
+func (o overlap) begin() int {
+	if o.size <= 0 {
 		return 0
 	}
-	speed, rtt := l.line()
-	return min(int(speed*rtt.Seconds()*overlapRounds), overlapMost)
-}
-
-var overlapping atomic.Int64 // bytes that streams have reserved
-
-// reserveOverlap returns how many of n bytes may wait in memory. Give them back later.
-func reserveOverlap(n int) int {
-	for {
-		used := overlapping.Load()
-		if n = min(n, overlapMost-int(used)); n < overlapLeast {
-			return 0
-		}
-		if overlapping.CompareAndSwap(used, used+int64(n)) {
-			return n
-		}
+	if _, busy := overlapping.LoadOrStore(o.line, true); busy {
+		return 0
 	}
+	return o.size
 }
+
+func (o overlap) end() { overlapping.Delete(o.line) }
 
 // tail is what the old stream still has to carry.
 type tail struct {
@@ -60,12 +64,12 @@ type tailPiece struct {
 }
 
 // newTail sends what is put into it, and then that the rest is elsewhere.
-func newTail(to sender, reserved int, after func()) *tail {
+func newTail(to sender, o overlap, after func()) *tail {
 	t := &tail{done: make(chan struct{})}
 	t.more = sync.NewCond(&t.mu)
 	go func() {
 		defer close(t.done)
-		defer overlapping.Add(-int64(reserved))
+		defer o.end()
 		w := &frameWriter{to: to, sent: paddedFrames}
 		for {
 			p, ok := t.next()

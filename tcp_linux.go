@@ -2,6 +2,9 @@ package placebo
 
 import (
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +28,20 @@ var kernelHasBBR = sync.OnceValue(func() bool {
 	}
 	defer unix.Close(fd)
 	return unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr") == nil
+})
+
+// kernelHolds is how many bytes a TCP connection can have on its way: what waits for an
+// acknowledgement takes up a buffer, and more than the data itself.
+var kernelHolds = sync.OnceValue(func() float64 {
+	most := 4 << 20 // of a buffer, usual in Linux
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/tcp_wmem"); err == nil {
+		if f := strings.Fields(string(b)); len(f) == 3 {
+			if n, err := strconv.Atoi(f[2]); err == nil {
+				most = n
+			}
+		}
+	}
+	return 0.7 * float64(most)
 })
 
 // maxUnsent is how much may wait in the kernel behind what is already on its way.

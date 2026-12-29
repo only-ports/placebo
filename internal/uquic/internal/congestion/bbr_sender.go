@@ -60,6 +60,7 @@ type bbrSender struct {
 
 	lineLost, lineAll protocol.ByteCount // without rounds that have overfilled a queue
 
+	roundRTT    time.Duration // the smallest
 	lostInRound protocol.ByteCount
 	ackInRound  protocol.ByteCount
 
@@ -93,7 +94,8 @@ const (
 	bbrJudgeLoss     = 100  // packets in a round at least, to judge by those that were lost
 	bbrShort         = 4    // rounds
 	bbrJudgeLine     = 1000 // packets
-	bbrStartupLoss   = 0.1  // of a round: the queue has overflown, this is no random loss
+	bbrStartupQueue  = 4 * time.Millisecond
+	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
 
 	bbrGuardLoss = 0.25
 	bbrCareful   = 100 // rounds
@@ -257,6 +259,8 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 		b.lineAll += all
 	}
 	b.lostInRound, b.ackInRound = 0, 0
+	waited := b.roundRTT - b.minRTT // everything in this round
+	b.roundRTT = 0
 	b.roundEnd = b.delivered
 	b.round++
 	if limited {
@@ -299,7 +303,9 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 	if b.filled || b.state != bbrStartup || limited {
 		return
 	}
-	if bw := b.bw.get(); bw >= b.fullBW*1.25 {
+	if bw := b.bw.get(); waited > b.minRTT/4+bbrStartupQueue {
+		b.filled, b.fullBW = true, bw // a queue has formed: that is the end of the line
+	} else if bw >= b.fullBW*1.25 {
 		b.fullBW, b.fullBWCount = bw, 0
 	} else if b.fullBWCount++; b.fullBWCount >= 3 {
 		b.filled = true
@@ -352,6 +358,9 @@ func (b *bbrSender) aggregate(size protocol.ByteCount, now monotime.Time) {
 
 func (b *bbrSender) updateRTT(now monotime.Time) {
 	latest := b.rtt.LatestRTT()
+	if b.roundRTT == 0 || latest < b.roundRTT {
+		b.roundRTT = latest
+	}
 	expired := !b.minRTTAt.IsZero() && now.Sub(b.minRTTAt) > bbrMinRTTWindow
 	if latest > 0 && (b.minRTT == 0 || latest <= b.minRTT || expired) {
 		b.minRTT, b.minRTTAt = latest, now

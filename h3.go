@@ -32,7 +32,7 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 	tuning := s.cfg.Tuning
 	h := &http3.Server{Handler: http.HandlerFunc(s.serveH3), TLSConfig: quicTLS(s.tls), EnableDatagrams: true, IdleTimeout: tuning.Idle,
 		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, MaxIncomingStreams: int64(tuning.Streams), EnableDatagrams: true,
-			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 2, MaxStreamReceiveWindow: uint64(serverWindows.stream),
+			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 2, MaxStreamReceiveWindow: 16 << 20,
 			InitialConnectionReceiveWindow: uint64(serverWindows.conn) / 2, MaxConnectionReceiveWindow: uint64(serverWindows.conn)},
 		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
 			v := s.welcome(q.RemoteAddr().String(), func() error { return q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
@@ -152,12 +152,12 @@ type h3Pipe struct {
 func (p *h3Pipe) connection() *quic.Conn { return p.quic }
 
 // line tells what is known about the way of this pipe.
-func (p *h3Pipe) line() (speed float64, rtt time.Duration) {
+func (p *h3Pipe) line() (conn any, speed float64, rtt time.Duration) {
 	if p.quic == nil {
-		return 0, 0
+		return nil, 0, 0
 	}
 	s := p.quic.ConnectionStats()
-	return float64(s.Bandwidth), s.MinRTT
+	return p.quic, float64(s.Bandwidth), s.MinRTT
 }
 
 func (p *h3Pipe) start(s h3Stream) {
@@ -383,7 +383,8 @@ func betterHere(q *quic.Conn) bool {
 		return true
 	}
 	s := q.ConnectionStats()
-	return s.LineLoss > muchLost && s.Bandwidth < slowLine
+	speed := float64(s.Bandwidth)
+	return s.LineLoss > muchLost && speed < slowLine || speed*s.MinRTT.Seconds() > kernelHolds()
 }
 
 // h3Way is a connection of a client.
@@ -520,7 +521,7 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 	c.NextProtos = []string{http3.NextProtoH3}
 	q, err := t.Dial(ctx, raw.RemoteAddr(), c, &quic.Config{MaxIdleTimeout: 30 * time.Second, HandshakeIdleTimeout: p.t.Connect, EnableDatagrams: true,
 		InitialPacketSize: 1250, DisablePathMTUDiscovery: true, // like Chrome, who does not look for more
-		InitialStreamReceiveWindow: 6 << 20, MaxStreamReceiveWindow: 6 << 20, InitialConnectionReceiveWindow: 15 << 20, MaxConnectionReceiveWindow: 15 << 20})
+		InitialStreamReceiveWindow: 6 << 20, MaxStreamReceiveWindow: 16 << 20, InitialConnectionReceiveWindow: 15 << 20, MaxConnectionReceiveWindow: 24 << 20})
 	if err != nil {
 		free()
 		var wrong *utls.CertificateVerificationError

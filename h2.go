@@ -926,11 +926,11 @@ func (h *h2Conn) speed() float64 {
 }
 
 // line tells what is known about the way of this pipe.
-func (s *h2Stream) line() (speed float64, rtt time.Duration) {
+func (s *h2Stream) line() (conn any, speed float64, rtt time.Duration) {
 	if s.h.pace == nil {
-		return 0, 0
+		return s.h, 0, 0
 	}
-	return s.h.pace.speed(), s.h.pace.roundTrip()
+	return s.h, s.h.pace.speed(), s.h.pace.roundTrip()
 }
 
 // goAway asks the other side for no more streams.
