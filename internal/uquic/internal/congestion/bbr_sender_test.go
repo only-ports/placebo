@@ -21,6 +21,8 @@ type line struct {
 	chunk protocol.ByteCount // that the application has ready at once, 0 means no end
 	pause time.Duration      // before the next one
 	quiet time.Duration      // little to send for so long at first
+	pages bool               // not that little: pages
+	seed  uint64
 	acks  int                // packets before an acknowledgement, 2 by default
 }
 
@@ -50,7 +52,7 @@ const simPacket = protocol.ByteCount(1400)
 
 // simulate sends through the line and returns what came of it.
 func simulate(l line, last time.Duration) simResult {
-	rnd := rand.New(rand.NewPCG(1, 2))
+	rnd := rand.New(rand.NewPCG(l.seed, 2))
 	rtt := &utils.RTTStats{}
 	s := NewBBRSender(rtt, simPacket)
 	start := monotime.Now()
@@ -76,6 +78,8 @@ func simulate(l line, last time.Duration) simResult {
 	warm := l.quiet + 3*time.Second
 	fresh := func() (protocol.ByteCount, time.Duration) { // what the application has next, and when
 		switch {
+		case now < l.quiet && l.pages:
+			return protocol.ByteCount(1+rnd.IntN(60)) * simPacket, time.Duration(20+rnd.IntN(100)) * time.Millisecond
 		case now < l.quiet:
 			return simPacket, 90 * time.Millisecond // alone on the line
 		case l.chunk == 0:
@@ -219,24 +223,42 @@ func simulate(l line, last time.Duration) simResult {
 
 const mbit = 1e6 / 8
 
+// The start of a transfer must not depend on what was sent before it, or on luck.
+func TestBBRStarts(t *testing.T) {
+	for _, loss := range []float64{0.01, 0.03} {
+		var firsts []time.Duration
+		for seed := range uint64(40) {
+			r := simulate(line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: loss, quiet: 2 * time.Second, pages: true, seed: seed}, 4*time.Second)
+			firsts = append(firsts, r.first)
+		}
+		slices.Sort(firsts)
+		t.Logf("%.0f%% loss: 1 MB after %v, %v at worst", 100*loss, firsts[len(firsts)/2].Round(time.Millisecond), firsts[len(firsts)-1].Round(time.Millisecond))
+		if firsts[0] == 0 || firsts[len(firsts)-1] > 600*time.Millisecond {
+			t.Error("too slow")
+		}
+	}
+}
+
 func TestBBR(t *testing.T) {
 	for name, c := range map[string]struct {
 		line
 		share  float64
 		queued time.Duration
 	}{
-		"no loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000}, 0.9, 30 * time.Millisecond},
-		"1% loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01}, 0.9, 30 * time.Millisecond},
-		"3% loss":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.03}, 0.85, 30 * time.Millisecond},
-		"small queue":     {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 50}, 0.8, 30 * time.Millisecond},
-		"slow":            {line{rate: 5 * mbit, delay: 50 * time.Millisecond, queue: 200}, 0.85, 60 * time.Millisecond},
-		"fast and near":   {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000}, 0.85, 10 * time.Millisecond},
-		"fast and far":    {line{rate: 400 * mbit, delay: 55 * time.Millisecond, queue: 5000}, 0.85, 50 * time.Millisecond},
-		"after silence":   {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second}, 0.9, 30 * time.Millisecond},
-		"rare acks":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, acks: 10}, 0.9, 30 * time.Millisecond},
-		"rare acks, fast": {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000, acks: 10}, 0.85, 10 * time.Millisecond},
-		"in pieces":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, chunk: 64 << 10, pause: 100 * time.Microsecond}, 0.85, 30 * time.Millisecond},
-		"in pieces, loss": {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, chunk: 64 << 10, pause: 300 * time.Microsecond}, 0.85, 30 * time.Millisecond},
+		"no loss":           {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000}, 0.9, 30 * time.Millisecond},
+		"1% loss":           {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01}, 0.9, 30 * time.Millisecond},
+		"3% loss":           {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.03}, 0.85, 30 * time.Millisecond},
+		"small queue":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 50}, 0.8, 30 * time.Millisecond},
+		"slow":              {line{rate: 5 * mbit, delay: 50 * time.Millisecond, queue: 200}, 0.85, 60 * time.Millisecond},
+		"fast and near":     {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000}, 0.85, 10 * time.Millisecond},
+		"fast and far":      {line{rate: 400 * mbit, delay: 55 * time.Millisecond, queue: 5000}, 0.85, 50 * time.Millisecond},
+		"after silence":     {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second}, 0.9, 30 * time.Millisecond},
+		"after pages, loss": {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.03, quiet: 3 * time.Second, pages: true}, 0.85, 30 * time.Millisecond},
+		"after pages":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second, pages: true}, 0.9, 30 * time.Millisecond},
+		"rare acks":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, acks: 10}, 0.9, 30 * time.Millisecond},
+		"rare acks, fast":   {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000, acks: 10}, 0.85, 10 * time.Millisecond},
+		"in pieces":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, chunk: 64 << 10, pause: 100 * time.Microsecond}, 0.85, 30 * time.Millisecond},
+		"in pieces, loss":   {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, chunk: 64 << 10, pause: 300 * time.Microsecond}, 0.85, 30 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

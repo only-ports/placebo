@@ -55,6 +55,7 @@ type ClientTuning struct {
 	Tick      time.Duration // between looks at a connection
 	Pause     time.Duration // a stream silent for longer starts counting anew
 	Heavy     int64         // bytes without a pause that make a big transfer
+	HeavyQUIC int64         // the same in HTTP/3, which is quicker at the start but costs more work
 	Doubt     time.Duration // how long it waits for one that has to prove it is alive
 	Again     time.Duration // before the servers are tried once more, longer after every failure
 }
@@ -66,7 +67,7 @@ func DefaultClientTuning() ClientTuning {
 		Penalty:  5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
 		KeepQUIC: 15 * time.Second,
 		Idle:     90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
-		Pause: 2 * time.Second, Heavy: 256 << 10, Doubt: time.Second,
+		Pause: 2 * time.Second, Heavy: 256 << 10, HeavyQUIC: 4 << 20, Doubt: time.Second,
 		Again: 200 * time.Millisecond,
 	}
 }
@@ -288,7 +289,11 @@ func (s *stream) sent(n int) {
 
 func (s *stream) count(r *run, n int) {
 	t := s.client.pool.t
-	if r.add(n, t.Pause) >= t.Heavy && s.id != (streamID{}) && s.moving.CompareAndSwap(false, true) {
+	heavy := t.Heavy
+	if s.carrier.quic() {
+		heavy = t.HeavyQUIC
+	}
+	if r.add(n, t.Pause) >= heavy && s.id != (streamID{}) && s.moving.CompareAndSwap(false, true) {
 		go s.goOn()
 	}
 }

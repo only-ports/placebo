@@ -17,6 +17,9 @@ type batchConn struct {
 
 	in   *[]byte // from readBuffers, only while something is left in it
 	r, w int     // what is left
+
+	records recordScanner // of what has been read
+	atLeast int           // what the kernel was asked to wait for
 }
 
 const readAhead = 128 << 10
@@ -55,10 +58,11 @@ func (c *batchConn) Write(p []byte) (int, error) {
 // Read is for one reader at a time, which is TLS.
 func (c *batchConn) Read(p []byte) (int, error) {
 	if c.in == nil {
-		b, n, err := readPooled(c.Conn)
+		b, n, err := c.fill()
 		if n == 0 {
 			return 0, err
 		}
+		c.records.scan((*b)[:n])
 		c.in, c.r, c.w = b, 0, n
 	}
 	n := copy(p, (*c.in)[c.r:c.w])
@@ -67,6 +71,30 @@ func (c *batchConn) Read(p []byte) (int, error) {
 		c.in = nil
 	}
 	return n, nil
+}
+
+// recordScanner knows where in a TLS record a stream of bytes is.
+type recordScanner struct {
+	left int // until the end of the record
+	head [5]byte
+	have int
+}
+
+func (s *recordScanner) scan(p []byte) {
+	for len(p) > 0 {
+		if s.left > 0 {
+			n := min(s.left, len(p))
+			s.left -= n
+			p = p[n:]
+			continue
+		}
+		n := copy(s.head[s.have:], p)
+		p = p[n:]
+		if s.have += n; s.have == len(s.head) {
+			s.have = 0
+			s.left = int(s.head[3])<<8 | int(s.head[4])
+		}
+	}
 }
 
 func readPlain(c net.Conn) (*[]byte, int, error) {

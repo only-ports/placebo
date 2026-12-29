@@ -78,6 +78,7 @@ const (
 	bbrMinWindow     = 4
 	bbrMinRTTWindow  = 10 * time.Second
 	bbrProbeRTTTime  = 200 * time.Millisecond
+	bbrJudgeLoss     = 100 // packets in a round at least, to judge by those that were lost
 	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
 )
 
@@ -199,10 +200,23 @@ func (b *bbrSender) OnPacketAcked(pn protocol.PacketNumber, size, _ protocol.Byt
 // endRound is called once in a round trip. With limited the application had too little to
 // send in it, which says nothing about the line.
 func (b *bbrSender) endRound(limited bool) {
-	lost := float64(b.lostInRound) / float64(max(1, b.lostInRound+b.ackInRound))
+	all := b.lostInRound + b.ackInRound
+	lost := float64(b.lostInRound) / float64(max(1, all))
+	if all < bbrJudgeLoss*b.mss { // one of a few is no sign of anything
+		lost = 0
+	}
 	b.lostInRound, b.ackInRound = 0, 0
 	b.roundEnd = b.delivered
 	b.round++
+	if b.state == bbrProbeBW && !limited {
+		// The line was taken for full by mistake or has got faster: it does not give more
+		// and more when asked for a little more. Look for the end of it quickly.
+		if bw := b.bw.get(); b.fullBW > 0 && bw >= b.fullBW*1.25 {
+			b.filled, b.fullBW, b.fullBWCount = false, bw, 0
+			b.state, b.pacingGain, b.cwndGain = bbrStartup, bbrHighGain, bbrHighGain
+		}
+		return
+	}
 	if b.filled || b.state != bbrStartup || limited {
 		return
 	}
