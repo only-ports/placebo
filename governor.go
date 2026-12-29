@@ -15,14 +15,15 @@ type governor struct {
 		measure() (lineState, bool) // false if the kernel does not tell
 	}
 
-	mu     sync.Mutex
-	limit  int64
-	last   lineState
-	lastAt time.Time
-	rates  []float64 // bytes per second, of the last rounds that filled the line
-	best   float64
-	grows  int // rounds without growth, the line is full after some
-	full   bool
+	mu       sync.Mutex
+	limit    int64
+	promised int64 // to those who have passed and not written yet
+	last     lineState
+	lastAt   time.Time
+	rates    []float64 // bytes per second, of the last rounds that filled the line
+	best     float64
+	grows    int // rounds without growth, the line is full after some
+	full     bool
 }
 
 type lineState struct {
@@ -39,27 +40,35 @@ const (
 	governorFirst  = 256 << 10            // at least, until the speed is known
 )
 
-// pass waits until more may be written.
-func (g *governor) pass() {
+// pass waits until n bytes more may be written. When they are, wrote has to be called.
+func (g *governor) pass(n int) {
 	for {
 		g.mu.Lock()
-		waiting := g.line.waiting()
+		waiting := g.line.waiting() + g.promised // several streams may ask at once
 		g.look(waiting)
 		limit, best := g.limit, g.best
 		if !g.full {
 			limit = max(limit, governorFirst)
 		}
-		g.mu.Unlock()
 		limit = max(limit, sentData)
 		if waiting < limit || waiting == 0 {
+			g.promised += int64(n)
+			g.mu.Unlock()
 			return
 		}
+		g.mu.Unlock()
 		pause := 2 * time.Millisecond
 		if best > 0 {
 			pause = time.Duration(float64(waiting-limit) / best * float64(time.Second))
 		}
 		time.Sleep(min(max(pause, 300*time.Microsecond), 20*time.Millisecond))
 	}
+}
+
+func (g *governor) wrote(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.promised -= int64(n)
 }
 
 // look updates the limit once in a round trip; g.mu is held.

@@ -50,9 +50,11 @@ func TestGovernorLearnsAndGrows(t *testing.T) {
 		g.learn(150e6/8, line.rtt)
 		start := time.Now()
 		for time.Since(start) < 3*time.Second {
-			g.pass()
+			n := g.atOnce()
+			g.pass(n)
 			line.settle()
-			line.sent += int64(g.atOnce())
+			line.sent += int64(n)
+			g.wrote(n)
 		}
 		if g.best < 0.95*line.rate {
 			t.Errorf("%.0f Mbit/s of 700", g.best*8/1e6)
@@ -72,9 +74,11 @@ func TestGovernor(t *testing.T) {
 				start := time.Now()
 				var middle float64
 				for time.Since(start) < 10*time.Second {
-					g.pass()
+					n := g.atOnce()
+					g.pass(n)
 					line.settle()
-					line.sent += int64(g.atOnce())
+					line.sent += int64(n)
+					g.wrote(n)
 					if time.Since(start) < 5*time.Second {
 						middle = line.arrived
 					}

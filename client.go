@@ -55,7 +55,7 @@ type ClientTuning struct {
 	Tick      time.Duration // between looks at a connection
 	Pause     time.Duration // a stream silent for longer starts counting anew
 	Heavy     int64         // bytes without a pause that make a big transfer
-	HeavyQUIC int64         // the same in HTTP/3, which is quicker at the start but costs more work
+	HeavyQUIC int64         // of all streams in HTTP/3, before the big ones leave it
 	Doubt     time.Duration // how long it waits for one that has to prove it is alive
 	Again     time.Duration // before the servers are tried once more, longer after every failure
 }
@@ -303,27 +303,30 @@ func (s *stream) dropOther() {
 // received is called for everything that comes. Whether it is better to move is known to
 // the server, which sends it.
 func (s *stream) received(n int) {
-	if s.isBig(&s.meter.down, n) {
+	if s.isBig(&s.meter.down, &s.carrier.down, n) {
 		s.move()
 	}
 }
 
 // sent is called for everything that goes.
 func (s *stream) sent(n int) {
-	if s.isBig(&s.meter.up, n) {
+	if s.isBig(&s.meter.up, &s.carrier.up, n) {
 		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic) {
 			s.move()
 		}
 	}
 }
 
-func (s *stream) isBig(r *run, n int) bool {
+// isBig counts and tells if the stream is a big transfer that does not belong here. HTTP/3
+// is quicker at the start but costs more work, so a few megabytes are fine there, of all
+// streams together.
+func (s *stream) isBig(own, all *run, n int) bool {
 	t := s.client.pool.t
-	heavy := t.Heavy
-	if s.carrier.quic() {
-		heavy = t.HeavyQUIC
+	big := own.add(n, t.Pause) >= t.Heavy
+	if together := all.add(n, t.Pause); s.carrier.quic() && together < t.HeavyQUIC {
+		return false
 	}
-	return r.add(n, t.Pause) >= heavy && s.id != (streamID{})
+	return big && s.id != (streamID{})
 }
 
 func (s *stream) move() {

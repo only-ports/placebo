@@ -98,6 +98,8 @@ type carrier struct {
 	binding []byte // ties signatures to this connection
 	bulk    bool   // for big transfers, the rest goes through the other one
 
+	down, up run // of all its streams together
+
 	// Guarded by pool.mu.
 	streams map[*meter]bool // open now
 	big     int             // of them are big transfers that have moved here

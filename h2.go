@@ -128,6 +128,7 @@ type h2Stream struct {
 	err     error
 
 	granted int // of begin, not used yet
+	paced   int // what the governor has promised to it
 
 	bulk     bool // lets others go first
 	moved    bool // from another connection, because it is a big transfer
@@ -344,8 +345,8 @@ func (s *h2Stream) weigh(n int) {
 func (s *h2Stream) begin(least, want int) (int, error) {
 	h := s.h
 	s.weigh(want)
-	if s.bulk && h.pace != nil {
-		h.pace.pass()
+	paced := s.bulk && h.pace != nil
+	if paced {
 		want = max(least, min(want, h.pace.atOnce()+frameHeader))
 	}
 	h.mu.Lock()
@@ -363,11 +364,22 @@ func (s *h2Stream) begin(least, want int) (int, error) {
 			h.send -= n
 			h.mu.Unlock()
 			s.granted = int(n)
+			if paced { // last, because it holds up the others
+				h.pace.pass(int(n))
+				s.paced = int(n)
+			}
 			h.gate.lock(!s.bulk)
 			h.batch.cork()
 			return int(n), nil
 		}
 		s.room.Wait()
+	}
+}
+
+func (s *h2Stream) wrote() {
+	if s.paced > 0 {
+		s.h.pace.wrote(s.paced)
+		s.paced = 0
 	}
 }
 
@@ -385,6 +397,7 @@ func (s *h2Stream) end(err error) error {
 		err = e
 	}
 	h.gate.unlock()
+	s.wrote()
 	if s.granted > 0 {
 		h.mu.Lock()
 		s.send += int64(s.granted)

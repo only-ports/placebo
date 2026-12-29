@@ -127,3 +127,34 @@ func TestH2WindowsComeBack(t *testing.T) {
 		t.Errorf("%d streams are left", len(client.streams))
 	}
 }
+
+// Streams that nobody reads must not stop the others.
+func TestH2StalledStreams(t *testing.T) {
+	client := pairH2(t, func(s *h2Stream) {
+		_ = s.respond([]hpack.HeaderField{{Name: ":status", Value: "200"}}, false)
+		_, _ = newFlow(s).out.Write(make([]byte, 20<<20))
+	})
+	var streams []*h2Stream
+	for range 4 {
+		s, err := client.open([]hpack.HeaderField{{Name: ":method", Value: "POST"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		streams = append(streams, s)
+	}
+	time.Sleep(300 * time.Millisecond) // three of them get full
+	done := make(chan int64, 1)
+	go func() {
+		n, _ := io.CopyN(io.Discard, &newFlow(streams[3]).in, 19<<20)
+		done <- n
+	}()
+	select {
+	case n := <-done:
+		if n != 19<<20 {
+			t.Errorf("%d bytes", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the stream that is read does not go on")
+	}
+}
