@@ -31,9 +31,9 @@ type lineState struct {
 
 const (
 	governorRounds = 10
-	governorStart  = 3.0                  // times what the line holds, while its speed is not known yet
-	governorGrow   = 2.0                  // when it has turned out to be faster than thought
-	governorSteady = 1.2                  // later
+	governorStart  = 3.0 // times what the line holds, while its speed is not known yet
+	governorGrow   = 2.0 // when it has turned out to be faster than thought
+	governorSteady = 1.2 // later
 	governorNear   = 3 * time.Millisecond
 	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
 	governorFirst  = 256 << 10            // at least, until the speed is known
@@ -146,7 +146,8 @@ func (g *governor) holds(minRTT time.Duration) float64 {
 // piece is how much should be written at once: a lot saves work, but on a slow line it
 // stands in the way of others for long. g.mu is held.
 func (g *governor) piece() int {
-	return min(max(int(g.best*governorPiece.Seconds()), sentData), atOnce*sentData)
+	frames := int(g.best*governorPiece.Seconds()) / sentData // full ones, no crumbs
+	return min(max(frames, 1), atOnce) * sentData
 }
 
 func (g *governor) atOnce() int {

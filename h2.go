@@ -347,7 +347,8 @@ func (s *h2Stream) begin(least, want int) (int, error) {
 	s.weigh(want)
 	paced := s.bulk && h.pace != nil
 	if paced {
-		want = max(least, min(want, h.pace.atOnce()+frameHeader))
+		n := h.pace.atOnce()
+		want = max(least, min(want, n+n/sentData*frameHeader))
 	}
 	h.mu.Lock()
 	for {
