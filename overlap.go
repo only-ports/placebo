@@ -10,7 +10,7 @@ import (
 // one begins with what comes after that. The receiver reads the old one to its end first,
 // so nothing gets mixed up, and nobody notices the change.
 const (
-	overlapRounds = 7       // round trips from 10 packets to a full line
+	overlapRounds = 4       // round trips, then the new one does the most of it
 	overlapMost   = 8 << 20 // bytes, they wait in memory
 	overlapFrom   = 1 << 20 // bytes that a direction has sent before, or there is nothing to keep up
 )
