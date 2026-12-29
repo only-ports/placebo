@@ -17,12 +17,16 @@ import (
 const openTimeout = 30 * time.Second
 
 // clientOptions are common for the commands that connect to a server.
-type clientOptions struct{ iface, browser *string }
+type clientOptions struct {
+	iface, browser *string
+	http3          *bool
+}
 
 func newClientOptions(c *command) clientOptions {
 	return clientOptions{
 		c.String("interface", "", "network interface to connect through, past another VPN"),
 		c.String("browser", "", "browser to look like, instead of the one in the link: auto, chrome or firefox"),
+		c.Bool("http3", true, "try HTTP/3 if the link offers it"),
 	}
 }
 
@@ -39,6 +43,9 @@ func (o clientOptions) client(c *command, args []string, event func(placebo.Even
 	}
 	cfg := placebo.ClientFrom(link)
 	cfg.Event = event
+	if !*o.http3 {
+		cfg.QUIC = nil
+	}
 	if *o.browser != "" {
 		cfg.Browser = *o.browser
 	}

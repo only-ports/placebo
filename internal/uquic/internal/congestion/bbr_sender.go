@@ -114,7 +114,13 @@ func (b *bbrSender) pacingRate() float64 {
 	if b.state == bbrProbeBW && gain == 1 {
 		gain = 0.99 // a queue that has formed goes away with time
 	}
-	return gain * bw
+	rate := gain * bw
+	if !b.filled && b.minRTT > 0 {
+		// So far it is only known what the application had to send. A page after some
+		// small things must not crawl because of that, the window is limit enough.
+		rate = max(rate, bbrHighGain*float64(b.cwnd)/b.minRTT.Seconds())
+	}
+	return rate
 }
 
 func (b *bbrSender) burst() protocol.ByteCount {

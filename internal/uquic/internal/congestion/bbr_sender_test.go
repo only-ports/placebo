@@ -241,7 +241,7 @@ func TestBBR(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := simulate(c.line, 10*time.Second)
-			t.Logf("%.0f%% of the line, waits %v, 1 MB after %v", 100*r.share, r.queued.Round(time.Millisecond), r.first.Round(time.Millisecond))
+			t.Logf("%s: %.0f%% of the line, waits %v, 1 MB after %v", name, 100*r.share, r.queued.Round(time.Millisecond), r.first.Round(time.Millisecond))
 			if r.share < c.share || r.queued > c.queued {
 				t.Error("worse than it should be")
 			}
