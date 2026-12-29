@@ -293,6 +293,9 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 		}
 		return
 	}
+	if limited {
+		b.fullBWCount = 0 // only a transfer that goes on fills the line, not a few bursts
+	}
 	if b.filled || b.state != bbrStartup || limited {
 		return
 	}
@@ -329,7 +332,8 @@ func (b *bbrSender) sample(p sentPacket, now monotime.Time) {
 		return
 	}
 	bw := float64(b.delivered-p.delivered) / d.Seconds()
-	if !p.limited || bw > b.bw.get() {
+	// A few bursts do not show that the line has become slower.
+	if !p.limited && b.busy >= bbrShort || bw > b.bw.get() {
 		b.bw.add(b.round, bw)
 	}
 }
