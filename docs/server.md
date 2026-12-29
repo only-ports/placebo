@@ -77,6 +77,14 @@ sudo -u placebo placebo init --domain example.com --config /etc/placebo/server.j
 The domain has to lead to the server already, and port 443 has to be open: the certificate comes from Let's Encrypt and is
 renewed by itself. It is kept next to the config.
 
+## HTTP/3
+
+The server listens on the same port numbers for UDP too. Clients use that for everything but big transfers: where packets are
+lost, pages open sooner and calls do not break up. Open the ports for UDP in the firewall as well. Clients that can not get
+through go on by TCP after a third of a second.
+
+To do without it, use `init --http3=false`, or remove `"http3": true` from the config and give out the links again.
+
 ## The site
 
 By default strangers see an almost empty page. Put the files of a real site into a directory and name it in the config:
@@ -96,4 +104,5 @@ without root rights use it only when it is the default, so turn it on for the wh
 echo net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/90-bbr.conf && sysctl --system
 ```
 
-Then restart Placebo. It says at the start if BBR is off.
+Then restart Placebo. It says at the start if BBR is off. Without it big transfers stay in HTTP/3, which has a BBR of its own,
+and cost the processor several times more.

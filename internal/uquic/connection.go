@@ -828,6 +828,9 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+	// Bandwidth is what the congestion control thinks this connection can send,
+	// in bytes per second.
+	Bandwidth uint64
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -843,6 +846,7 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		PacketsReceived: c.connStats.PacketsReceived.Load(),
 		BytesLost:       c.connStats.BytesLost.Load(),
 		PacketsLost:     c.connStats.PacketsLost.Load(),
+		Bandwidth:       c.connStats.Bandwidth.Load(),
 	}
 }
 

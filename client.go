@@ -277,23 +277,34 @@ func (s *stream) Close() error {
 	return err
 }
 
-// received is called for everything that comes.
-func (s *stream) received(n int) { s.count(&s.meter.down, n) }
-
-// sent is called for everything that goes.
-func (s *stream) sent(n int) {
-	if !s.carrier.quic() || kernelHasBBR() {
-		s.count(&s.meter.up, n)
+// received is called for everything that comes. Whether it is better to move is known to
+// the server, which sends it.
+func (s *stream) received(n int) {
+	if s.isBig(&s.meter.down, n) {
+		s.move()
 	}
 }
 
-func (s *stream) count(r *run, n int) {
+// sent is called for everything that goes.
+func (s *stream) sent(n int) {
+	if s.isBig(&s.meter.up, n) {
+		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic) {
+			s.move()
+		}
+	}
+}
+
+func (s *stream) isBig(r *run, n int) bool {
 	t := s.client.pool.t
 	heavy := t.Heavy
 	if s.carrier.quic() {
 		heavy = t.HeavyQUIC
 	}
-	if r.add(n, t.Pause) >= heavy && s.id != (streamID{}) && s.moving.CompareAndSwap(false, true) {
+	return r.add(n, t.Pause) >= heavy && s.id != (streamID{})
+}
+
+func (s *stream) move() {
+	if s.moving.CompareAndSwap(false, true) {
 		go s.goOn()
 	}
 }

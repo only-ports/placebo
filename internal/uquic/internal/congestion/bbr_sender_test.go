@@ -23,7 +23,7 @@ type line struct {
 	quiet time.Duration      // little to send for so long at first
 	pages bool               // not that little: pages
 	seed  uint64
-	acks  int                // packets before an acknowledgement, 2 by default
+	acks  int // packets before an acknowledgement, 2 by default
 }
 
 type simEvent struct {

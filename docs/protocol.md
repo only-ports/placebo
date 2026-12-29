@@ -172,8 +172,9 @@ ends that direction and goes on with frames in the new stream. The other side re
 the new one, whichever comes first. The two directions do not wait for each other. An end of the old stream *without* such a
 frame means what it always does. What ends the new stream ends all of it.
 
-When to move is up to the client. A good moment is when a direction has carried 256 KB without a pause. A server may refuse
-to take a stream from HTTP/3 to HTTP/2 if its kernel can not send well over TCP where packets are lost.
+When to move is up to the client. A good moment is when a direction has carried 256 KB without a pause, or 4 MB in HTTP/3, which
+is quicker at the start. A server refuses with code `3` to take a stream from HTTP/3 to HTTP/2 when that would make it slower:
+if its kernel has no BBR, or if many packets are lost.
 
 ### Padding
 

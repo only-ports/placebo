@@ -348,6 +348,24 @@ func (s *sieve) first(number uint16) bool {
 	return !known
 }
 
+// Where many packets are lost, TCP in the kernel does worse than QUIC here: it stops for a
+// long time when a repeated packet is lost too. Up to some speed the work that QUIC makes
+// is no trouble even for a small server.
+const (
+	muchLost  = 0.015
+	judgeFrom = 1000      // packets
+	slowLine  = 150e6 / 8 // bytes per second
+)
+
+// betterHere tells whether big transfers should stay in this connection.
+func betterHere(q *quic.Conn) bool {
+	if !kernelHasBBR() {
+		return true
+	}
+	s := q.ConnectionStats()
+	return s.PacketsSent > judgeFrom && float64(s.PacketsLost) > muchLost*float64(s.PacketsSent) && s.Bandwidth < slowLine
+}
+
 // h3Way is a connection of a client.
 type h3Way struct {
 	quic    *quic.Conn

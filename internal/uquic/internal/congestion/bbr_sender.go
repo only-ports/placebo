@@ -98,6 +98,9 @@ func (b *bbrSender) bandwidth() float64 {
 	return b.bw.get()
 }
 
+// Bandwidth is what this connection has got of the line lately, in bytes per second.
+func (b *bbrSender) Bandwidth() float64 { return b.bw.get() }
+
 // SetLineSpeed gives the sender a source of knowledge about the line, in bytes per second.
 func (b *bbrSender) SetLineSpeed(known func() float64) { b.known = known }
 
