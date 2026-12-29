@@ -151,6 +151,15 @@ type h3Pipe struct {
 
 func (p *h3Pipe) connection() *quic.Conn { return p.quic }
 
+// line tells what is known about the way of this pipe.
+func (p *h3Pipe) line() (speed float64, rtt time.Duration) {
+	if p.quic == nil {
+		return 0, 0
+	}
+	s := p.quic.ConnectionStats()
+	return float64(s.Bandwidth), s.MinRTT
+}
+
 func (p *h3Pipe) start(s h3Stream) {
 	p.s = s
 	p.ioPipe = ioPipe{r: s, w: s}

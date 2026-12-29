@@ -1,0 +1,62 @@
+package placebo
+
+import (
+	"bytes"
+	"crypto/rand"
+	"io"
+	mrand "math/rand/v2"
+	"testing"
+	"time"
+)
+
+// slowWriter lets the old stream fall behind the new one.
+type slowWriter struct{ io.WriteCloser }
+
+func (w slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(200 * time.Microsecond)
+	return w.WriteCloser.Write(p)
+}
+
+// Whatever part of a transfer goes through the old stream, the reader gets it in order.
+func TestOverlap(t *testing.T) {
+	for _, c := range []struct{ before, overlap, size int }{
+		{2 << 20, 1 << 20, 5 << 20},
+		{2 << 20, 1 << 20, 2<<20 + 300<<10}, // it ends before the old stream has got its part
+		{2 << 20, 1 << 20, 2 << 20},         // or right after the change
+		{2 << 20, 0, 4 << 20},
+		{100 << 10, 1 << 20, 4 << 20}, // too little so far to keep anything up
+	} {
+		data := make([]byte, c.size)
+		_, _ = rand.Read(data)
+		r1, w1 := io.Pipe()
+		r2, w2 := io.Pipe()
+		first, second := &ioPipe{r1, slowWriter{w1}, func() {}}, &ioPipe{r2, w2, func() {}}
+		w := &frameWriter{to: first, move: make(chan sender, 1), overlap: c.overlap}
+		r := &frameReader{from: first, move: make(chan source, 1), mayMove: func() bool { return true }}
+		r.move <- second
+		go func() {
+			for sent := 0; sent < len(data); {
+				n := min(1+mrand.IntN(150<<10), len(data)-sent)
+				if sent < c.before {
+					n = min(n, c.before-sent)
+				} else if w.move != nil && w.to == sender(first) && len(w.move) == 0 {
+					w.move <- second
+				}
+				if k, err := w.Write(data[sent : sent+n]); k != n || err != nil {
+					t.Error(k, err)
+				}
+				sent += n
+			}
+			if w.to == sender(first) {
+				w.move <- second
+				_ = w.follow()
+			}
+			_ = w.finish()
+			w.drain()
+		}()
+		got, err := io.ReadAll(r)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Errorf("%+v: %d bytes of %d, %v", c, len(got), len(data), err)
+		}
+	}
+}

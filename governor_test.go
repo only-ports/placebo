@@ -1,6 +1,7 @@
 package placebo
 
 import (
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,6 +15,9 @@ type pretended struct {
 	arrived float64
 	past    []arrival // the last round trip
 	loss    float64
+
+	restarts int
+	pacing   float64
 }
 
 type arrival struct {
@@ -40,8 +44,13 @@ func (p *pretended) settle() float64 {
 func (p *pretended) look() (lineState, bool) {
 	acked := p.settle()
 	return lineState{waiting: p.sent - int64(acked), delivered: uint64(acked), minRTT: p.rtt,
+		rtt:     p.rtt + time.Duration((float64(p.sent)-p.arrived)/p.rate*float64(time.Second)),
 		packets: uint32(p.sent / 1400), repeated: uint32(float64(p.sent/1400) * p.loss)}, true
 }
+
+func (p *pretended) restart() { p.restarts++ }
+
+func (p *pretended) pace(speed float64) { p.pacing = speed }
 
 // What another connection has found out may be far too little.
 func TestGovernorLearnsAndGrows(t *testing.T) {
@@ -63,20 +72,37 @@ func TestGovernorLearnsAndGrows(t *testing.T) {
 	})
 }
 
-func TestGovernorLeavesLossyLines(t *testing.T) {
+// Where packets are lost the speed is limited, close to what the line can do.
+func TestGovernorOnLossyLines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, loss := range []float64{0, 0.02} {
 			line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: loss}
 			g := &governor{line: line}
-			for start := time.Now(); time.Since(start) < 3*time.Second && !g.away.After(time.Now()); {
+			var queue []time.Duration
+			for start := time.Now(); time.Since(start) < 10*time.Second; {
 				n := g.atOnce()
 				g.pass(n)
 				line.settle()
 				line.sent += int64(n)
 				g.wrote(n)
+				if line.pacing > 0 { // this is what the kernel does
+					time.Sleep(time.Duration(float64(n) / line.pacing * float64(time.Second)))
+				} else if line.loss > 0 {
+					time.Sleep(time.Duration(float64(n) / line.rate / 2 * float64(time.Second)))
+				}
+				if time.Since(start) > 5*time.Second {
+					queue = append(queue, time.Duration((float64(line.sent)-line.arrived)/line.rate*float64(time.Second)))
+				}
 			}
-			if gone := g.away.After(time.Now()); gone != (loss > 0) {
-				t.Errorf("%.0f%% loss: gone %v", 100*loss, gone)
+			slices.Sort(queue)
+			if got := line.arrived / 10 / line.rate; got < 0.9 {
+				t.Errorf("%.0f%% loss: %.0f%% of the line", 100*loss, 100*got)
+			}
+			if q := queue[len(queue)*9/10]; q > 40*time.Millisecond {
+				t.Errorf("%.0f%% loss: a queue of %v", 100*loss, q)
+			}
+			if paced := line.pacing > 0; paced != (loss > 0) {
+				t.Errorf("%.0f%% loss: paced %v", 100*loss, paced)
 			}
 		}
 	})
@@ -114,4 +140,22 @@ func TestGovernor(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The kernel has to look for the speed again where it has given up too early, but not all
+// the time.
+func TestGovernorRestarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, loss := range []float64{0, 0.02} {
+			line := &pretended{rate: 100e6 / 8, rtt: 60 * time.Millisecond, loss: loss, sent: 1 << 20}
+			g := &governor{line: line}
+			for range 100 {
+				g.begins()
+				time.Sleep(210 * time.Millisecond)
+			}
+			if want := map[bool]int{true: 3}[loss > 0]; line.restarts != want {
+				t.Errorf("%.0f%% loss: %d times instead of %d", 100*loss, line.restarts, want)
+			}
+		}
+	})
 }

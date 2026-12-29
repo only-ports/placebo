@@ -68,8 +68,14 @@ type frameWriter struct {
 	buf  []byte // of frames with padding
 
 	count func(int) // of data that has gone, may be nil
+	after func()    // called when the first stream has nothing more to carry, may be nil
 
-	mu       sync.Mutex // for changing to, and for
+	total   int   // bytes of data that have gone
+	overlap int   // how much the old stream should still carry after a change
+	tail    *tail // which does that, may be nil
+	left    int   // bytes to go there
+
+	mu       sync.Mutex // for changing to and tail, and for
 	finished bool
 }
 
@@ -84,17 +90,30 @@ func (f *frameWriter) follow() error {
 func (f *frameWriter) followLocked() error {
 	select {
 	case next := <-f.move:
-		if err := f.whole(kindControl, []byte{controlMoved}); err != nil {
-			return err
-		}
-		if err := f.to.CloseWrite(); err != nil {
-			return err
+		old := f.to
+		var t *tail
+		if f.total >= overlapFrom && f.overlap > 0 {
+			t = newTail(old, f.after)
+			f.left = f.overlap
+		} else {
+			if err := f.whole(kindControl, []byte{controlMoved}); err != nil {
+				return err
+			}
+			if err := old.CloseWrite(); err != nil {
+				return err
+			}
+			if f.after != nil {
+				f.after()
+			}
 		}
 		f.mu.Lock()
-		f.to = next
+		f.to, f.tail = next, t
 		finished := f.finished
 		f.mu.Unlock()
 		if finished { // while this was going on
+			if t != nil {
+				t.end()
+			}
 			return next.CloseWrite()
 		}
 	default:
@@ -106,9 +125,22 @@ func (f *frameWriter) followLocked() error {
 func (f *frameWriter) finish() error {
 	f.mu.Lock()
 	f.finished = true
-	to := f.to
+	to, t := f.to, f.tail
 	f.mu.Unlock()
+	if t != nil {
+		t.end()
+	}
 	return to.CloseWrite()
+}
+
+// drain waits until the old stream has carried its part after a change.
+func (f *frameWriter) drain() {
+	f.busy.Lock()
+	t := f.tail
+	f.busy.Unlock()
+	if t != nil {
+		<-t.done
+	}
 }
 
 // sendInPlace sends the data b[headroom:]. It spoils b: headers are written over what has
@@ -119,6 +151,20 @@ func (f *frameWriter) sendInPlace(b []byte) (int, error) {
 	if err := f.followLocked(); err != nil {
 		return 0, err
 	}
+	if f.left > 0 {
+		n := len(b) - headroom
+		if err := f.tail.put(b); err != nil {
+			return 0, err
+		}
+		if f.count != nil {
+			f.count(n)
+		}
+		if f.left -= n; f.left <= 0 {
+			f.tail.end()
+		}
+		return n, nil
+	}
+	f.total += len(b) - headroom
 	pos := headroom
 	for pos < len(b) {
 		n, err := f.batch(b, pos)
@@ -276,6 +322,7 @@ type frameReader struct {
 	err     error
 
 	count func(int) // of data that has come, may be nil
+	after func()    // called when the first stream is over, may be nil
 }
 
 // refill gives back what has been read and waits for more.
@@ -394,6 +441,9 @@ func (f *frameReader) obey() error {
 			return io.ErrUnexpectedEOF
 		}
 		f.from = from
+		if f.after != nil {
+			f.after()
+		}
 	}
 	return nil
 }

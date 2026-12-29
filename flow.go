@@ -3,6 +3,7 @@ package placebo
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // pipe is one stream of a connection, of HTTP/2 or HTTP/3.
@@ -23,13 +24,23 @@ type flow struct {
 	promised bool // the other side may move
 	over     bool
 	done     chan struct{} // closed at the end
+
+	moved atomic.Int32 // directions
+	left  func()       // called when both have moved, may be nil
 }
 
 func newFlow(p pipe) *flow {
 	f := &flow{pipes: []pipe{p}, done: make(chan struct{})}
 	f.in.from, f.in.move, f.in.mayMove = p, make(chan source, 1), f.mayMove
 	f.out.to, f.out.move = p, make(chan sender, 1)
+	f.in.after, f.out.after = f.half, f.half
 	return f
+}
+
+func (f *flow) half() {
+	if f.moved.Add(1) == 2 && f.left != nil {
+		go f.left()
+	}
 }
 
 // promise lets the other side move, which works once. goOn has to follow, or refuse.
@@ -69,6 +80,7 @@ func (f *flow) goOn(p pipe) bool {
 	if f.over || len(f.pipes) > 1 {
 		return false
 	}
+	f.out.overlap = overlapFor(f.pipes[0]) // the writer looks at it after it has got the pipe
 	f.pipes = append(f.pipes, p)
 	f.in.move <- p
 	f.out.move <- p
@@ -86,8 +98,13 @@ func (f *flow) lost() {
 	}
 }
 
-// CloseWrite tells the other side that there is nothing more to send.
-func (f *flow) CloseWrite() error { return f.out.finish() }
+// CloseWrite tells the other side that there is nothing more to send. Everything has gone
+// when it returns.
+func (f *flow) CloseWrite() error {
+	err := f.out.finish()
+	f.out.drain()
+	return err
+}
 
 // Close ends the flow in both directions at once.
 func (f *flow) Close() error {

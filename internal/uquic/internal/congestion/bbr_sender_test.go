@@ -2,6 +2,7 @@ package congestion
 
 import (
 	"container/heap"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -48,6 +49,7 @@ type simResult struct {
 	queued time.Duration // that 95% of packets waited at most
 	lost   float64       // of what was sent after the first seconds
 	first  time.Duration // until 1 MB has arrived
+	more   time.Duration // until 16 MB have
 }
 
 const simPacket = protocol.ByteCount(1400)
@@ -78,7 +80,7 @@ func simulate(l line, last time.Duration) simResult {
 	var waits []time.Duration
 	var pn protocol.PacketNumber
 	var unacked []protocol.PacketNumber
-	var first time.Duration
+	var first, more time.Duration
 	warm := l.quiet + 3*time.Second
 	fresh := func() (protocol.ByteCount, time.Duration) { // what the application has next, and when
 		switch {
@@ -141,6 +143,9 @@ func simulate(l line, last time.Duration) simResult {
 		}
 		if first == 0 && arrived >= 1<<20 {
 			first = now - l.quiet
+		}
+		if more == 0 && arrived >= 16<<20 {
+			more = now - l.quiet
 		}
 		if now > warm {
 			counted += simPacket
@@ -235,7 +240,7 @@ func simulate(l line, last time.Duration) simResult {
 		e.do()
 	}
 	slices.Sort(waits)
-	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first, lost: 1 - float64(passed3)/float64(max(1, after3))}
+	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first, more: more, lost: 1 - float64(passed3)/float64(max(1, after3))}
 	if len(waits) > 0 {
 		r.queued = waits[len(waits)*95/100]
 	}
@@ -247,14 +252,18 @@ const mbit = 1e6 / 8
 // The start of a transfer must not depend on what was sent before it, or on luck.
 func TestBBRStarts(t *testing.T) {
 	for _, loss := range []float64{0.01, 0.03} {
-		var firsts []time.Duration
+		var firsts, mores []time.Duration
 		for seed := range uint64(40) {
-			r := simulate(line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: loss, quiet: 2 * time.Second, pages: true, seed: seed}, 4*time.Second)
-			firsts = append(firsts, r.first)
+			r := simulate(line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: loss, quiet: 5 * time.Second, pages: true, seed: seed}, 9*time.Second)
+			firsts, mores = append(firsts, r.first), append(mores, r.more)
 		}
 		slices.Sort(firsts)
-		t.Logf("%.0f%% loss: 1 MB after %v, %v at worst", 100*loss, firsts[len(firsts)/2].Round(time.Millisecond), firsts[len(firsts)-1].Round(time.Millisecond))
-		if firsts[0] == 0 || firsts[len(firsts)-1] > 700*time.Millisecond {
+		slices.Sort(mores)
+		show := func(d []time.Duration) string {
+			return fmt.Sprint(d[len(d)/2].Round(time.Millisecond), ", at worst ", d[len(d)-1].Round(time.Millisecond))
+		}
+		t.Logf("%.0f%% loss: 1 MB after %s, 16 MB after %s", 100*loss, show(firsts), show(mores))
+		if firsts[0] == 0 || firsts[len(firsts)-1] > 700*time.Millisecond || mores[0] == 0 || mores[len(mores)-1] > 2500*time.Millisecond {
 			t.Error("too slow")
 		}
 	}

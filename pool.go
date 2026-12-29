@@ -44,6 +44,17 @@ type meter struct {
 	at       *carrier
 }
 
+// grows tells if a stream is about to be a big transfer: it can move only once.
+func (m *meter) grows(t ClientTuning) bool {
+	recent := time.Now().Add(-t.Pause).UnixNano()
+	for _, r := range []*run{&m.down, &m.up} {
+		if !m.udp && r.bytes.Load() > t.Heavy/8 && r.last.Load() > recent {
+			return true
+		}
+	}
+	return false
+}
+
 // way is a connection that takes requests.
 type way interface {
 	open(cookie string) (asked, error)
@@ -877,7 +888,7 @@ func (p *pool) evacuate(from *carrier) {
 	}
 	to, n := p.carriers[i], 0
 	for m := range from.streams {
-		if s := m.stream; s != nil && !m.big && n < mostEvacuated {
+		if s := m.stream; s != nil && !m.big && !m.grows(p.t) && n < mostEvacuated {
 			n++
 			to.streams[m] = true
 			go s.leave(to)

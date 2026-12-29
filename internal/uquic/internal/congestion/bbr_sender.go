@@ -53,7 +53,7 @@ type bbrSender struct {
 		passed    time.Duration
 	}
 	roundAt monotime.Time
-	careful bool // no fast start any more, one has overfilled the line
+	careful int64 // no fast start before this round, one has overfilled the line
 
 	cycle   int
 	cycleAt monotime.Time
@@ -94,6 +94,9 @@ const (
 	bbrShort         = 4    // rounds
 	bbrJudgeLine     = 1000 // packets
 	bbrStartupLoss   = 0.1  // of a round: the queue has overflown, this is no random loss
+
+	bbrGuardLoss = 0.25
+	bbrCareful   = 100 // rounds
 
 	bbrTooMuch       = 0.08 // lost in a round: more than a bad line loses by itself
 	bbrJudgeCeiling  = 250  // packets at least
@@ -261,9 +264,12 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 	} else {
 		b.busy++
 	}
-	if lost > bbrStartupLoss {
+	// Of a hundred packets a bad line may lose that many by chance.
+	tooMuch := lost > bbrGuardLoss || lost > bbrStartupLoss && all >= bbrJudgeCeiling*b.mss
+	if tooMuch {
 		// Something drops what is too much. More of it would only be dropped too.
-		b.filled, b.careful = true, true
+		b.filled, b.fullBW = true, max(b.fullBW, b.bw.get())
+		b.careful = b.round + bbrCareful
 	}
 	if limited { // and says nothing about the line, but a lot was lost if it was much
 		b.judged.lost, b.judged.got, b.judged.passed = 0, 0, 0
@@ -275,10 +281,10 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 		b.adjustCeiling(float64(j.lost)/float64(j.lost+j.got), float64(j.got)/max(j.passed.Seconds(), 1e-3))
 		b.judged.lost, b.judged.got, b.judged.passed = 0, 0, 0
 	}
-	if lost > bbrStartupLoss {
+	if tooMuch {
 		return
 	}
-	if b.state == bbrProbeBW && !limited && !b.careful {
+	if b.state == bbrProbeBW && !limited && b.ceiling == 0 && b.round >= b.careful {
 		// The line was taken for full by mistake or has got faster: it does not give more
 		// and more when asked for a little more. Look for the end of it quickly.
 		if bw := b.bw.get(); b.fullBW > 0 && bw >= b.fullBW*1.25 {

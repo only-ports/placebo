@@ -554,6 +554,7 @@ func TestBigTransfersMove(t *testing.T) {
 			t.Fatal(err)
 		} else {
 			t.Cleanup(func() { s.Close() })
+			go func() { _, _ = s.in.WriteTo(io.Discard) }() // or it does not notice that it has moved
 		}
 		w.settles(t, "tu")
 		w.download(t, endless(t))
@@ -606,9 +607,10 @@ func TestBigTransfersMove(t *testing.T) {
 			t.Errorf("%d connections", n)
 		}
 	})
-	t.Run("and live on without the first connection", func(t *testing.T) {
+	t.Run("and live on without the other connection", func(t *testing.T) {
 		w := newWorld(t, nil)
 		s := w.download(t, endless(t))
+		w.settles(t, "", "*B")
 		w.pool.mu.Lock()
 		var first *carrier
 		for _, c := range w.pool.carriers {

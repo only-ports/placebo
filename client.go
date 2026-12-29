@@ -399,6 +399,7 @@ func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request
 	}
 	s := &stream{flow: newFlow(p), client: c, id: r.stream, meter: m, carrier: conn, local: conn.local}
 	s.in.count, s.out.count = s.received, s.sent
+	s.left = func() { c.pool.release(conn, m) }
 	answered, early := make(chan struct{}), make(chan bool, 1)
 	go func() { early <- app != nil && app.sendEarly(&s.out, answered) }()
 	fields, err := p.wait(ctx)

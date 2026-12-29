@@ -340,7 +340,12 @@ func (s *h2Stream) weigh(n int) {
 	}
 	s.lastSent = now
 	s.run += n
-	s.bulk = s.run > bulkFrom
+	if bulk := s.run > bulkFrom; bulk != s.bulk {
+		s.bulk = bulk
+		if bulk && s.h.pace != nil {
+			s.h.pace.begins()
+		}
+	}
 }
 
 // begin reserves the right to send frames with least to want bytes in them and waits
@@ -352,6 +357,8 @@ func (s *h2Stream) begin(least, want int) (int, error) {
 	if paced {
 		n := h.pace.atOnce()
 		want = max(least, min(want, n+n/sentData*frameHeader))
+	} else if h.pace != nil {
+		h.pace.frees()
 	}
 	h.mu.Lock()
 	for {
@@ -916,6 +923,14 @@ func (h *h2Conn) speed() float64 {
 		return 0
 	}
 	return h.pace.speed()
+}
+
+// line tells what is known about the way of this pipe.
+func (s *h2Stream) line() (speed float64, rtt time.Duration) {
+	if s.h.pace == nil {
+		return 0, 0
+	}
+	return s.h.pace.speed(), s.h.pace.roundTrip()
 }
 
 // goAway asks the other side for no more streams.
