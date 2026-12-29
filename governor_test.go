@@ -36,10 +36,9 @@ func (p *pretended) settle() float64 {
 	return p.past[0].arrived
 }
 
-func (p *pretended) waiting() int64 { return p.sent - int64(p.settle()) }
-
-func (p *pretended) measure() (lineState, bool) {
-	return lineState{acked: uint64(p.settle()), minRTT: p.rtt}, true
+func (p *pretended) look() (lineState, bool) {
+	acked := p.settle()
+	return lineState{waiting: p.sent - int64(acked), delivered: uint64(acked), minRTT: p.rtt}, true
 }
 
 // What another connection has found out may be far too little.

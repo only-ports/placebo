@@ -32,6 +32,7 @@ type bbrSender struct {
 
 	bw         maxFilter      // bytes per second over the last rounds
 	known      func() float64 // the speed of the line if somebody else knows it, may be nil
+	busy       int            // rounds in a row that were filled
 	round      int64
 	roundEnd   protocol.ByteCount // the round is over when a packet sent after it is acknowledged
 	roundStart bool
@@ -47,6 +48,8 @@ type bbrSender struct {
 
 	cycle   int
 	cycleAt monotime.Time
+
+	lineLost, lineAll protocol.ByteCount // without rounds that have overfilled a queue
 
 	lostInRound protocol.ByteCount
 	ackInRound  protocol.ByteCount
@@ -78,8 +81,10 @@ const (
 	bbrMinWindow     = 4
 	bbrMinRTTWindow  = 10 * time.Second
 	bbrProbeRTTTime  = 200 * time.Millisecond
-	bbrJudgeLoss     = 100 // packets in a round at least, to judge by those that were lost
-	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
+	bbrJudgeLoss     = 100  // packets in a round at least, to judge by those that were lost
+	bbrShort         = 4    // rounds
+	bbrJudgeLine     = 1000 // packets
+	bbrStartupLoss   = 0.1  // of a round: the queue has overflown, this is no random loss
 )
 
 var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
@@ -92,7 +97,9 @@ func NewBBRSender(rtt *utils.RTTStats, mss protocol.ByteCount) SendAlgorithmWith
 
 // bandwidth is what the line can do, not only what this connection has got of it.
 func (b *bbrSender) bandwidth() float64 {
-	if b.known != nil {
+	// Something short may use the whole line. Who has more to send has to share it with
+	// the other connection, and finds out how much there is for both.
+	if b.known != nil && b.busy < bbrShort {
 		return max(b.bw.get(), b.known())
 	}
 	return b.bw.get()
@@ -100,6 +107,15 @@ func (b *bbrSender) bandwidth() float64 {
 
 // Bandwidth is what this connection has got of the line lately, in bytes per second.
 func (b *bbrSender) Bandwidth() float64 { return b.bw.get() }
+
+// LineLoss is the part of bytes that the line loses by itself, 0 if too few were sent to
+// tell.
+func (b *bbrSender) LineLoss() float64 {
+	if b.lineAll < bbrJudgeLine*b.mss {
+		return 0
+	}
+	return float64(b.lineLost) / float64(b.lineAll)
+}
 
 // SetLineSpeed gives the sender a source of knowledge about the line, in bytes per second.
 func (b *bbrSender) SetLineSpeed(known func() float64) { b.known = known }
@@ -208,9 +224,18 @@ func (b *bbrSender) endRound(limited bool) {
 	if all < bbrJudgeLoss*b.mss { // one of a few is no sign of anything
 		lost = 0
 	}
+	if lost < bbrStartupLoss { // or the queue was too short, which says nothing about the line
+		b.lineLost += b.lostInRound
+		b.lineAll += all
+	}
 	b.lostInRound, b.ackInRound = 0, 0
 	b.roundEnd = b.delivered
 	b.round++
+	if limited {
+		b.busy = 0
+	} else {
+		b.busy++
+	}
 	if b.state == bbrProbeBW && !limited {
 		// The line was taken for full by mistake or has got faster: it does not give more
 		// and more when asked for a little more. Look for the end of it quickly.

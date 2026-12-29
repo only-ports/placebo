@@ -831,6 +831,9 @@ type ConnectionStats struct {
 	// Bandwidth is what the congestion control thinks this connection can send,
 	// in bytes per second.
 	Bandwidth uint64
+	// LineLoss is the part of bytes that the line loses by itself, and not because
+	// a queue was full. It is 0 as long as too few were sent to tell.
+	LineLoss float64
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -847,6 +850,7 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		BytesLost:       c.connStats.BytesLost.Load(),
 		PacketsLost:     c.connStats.PacketsLost.Load(),
 		Bandwidth:       c.connStats.Bandwidth.Load(),
+		LineLoss:        float64(c.connStats.LineLoss.Load()) / 1e6,
 	}
 }
 

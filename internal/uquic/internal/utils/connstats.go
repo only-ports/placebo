@@ -12,4 +12,5 @@ type ConnectionStats struct {
 	BytesLost       atomic.Uint64
 	PacketsLost     atomic.Uint64
 	Bandwidth       atomic.Uint64
+	LineLoss        atomic.Uint64 // in a million
 }

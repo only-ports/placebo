@@ -10,10 +10,7 @@ import (
 // everything else that goes there: a call, a page, a game. The governor measures the line
 // and stops writing earlier. That costs no speed as long as the line is full.
 type governor struct {
-	line interface { // the connection as the kernel sees it
-		waiting() int64             // bytes sent or to be sent and not acknowledged
-		measure() (lineState, bool) // false if the kernel does not tell
-	}
+	line interface{ look() (lineState, bool) } // the connection as the kernel sees it, false if it does not tell
 
 	mu       sync.Mutex
 	limit    int64
@@ -27,8 +24,9 @@ type governor struct {
 }
 
 type lineState struct {
-	acked  uint64 // bytes, since the start
-	minRTT time.Duration
+	waiting   int64  // bytes on the way or to be sent. Those that have arrived behind a lost one do not count
+	delivered uint64 // bytes since the start, with them
+	minRTT    time.Duration
 }
 
 const (
@@ -36,6 +34,7 @@ const (
 	governorStart  = 3.0                  // times what the line holds, while its speed is not known yet
 	governorGrow   = 2.0                  // when it has turned out to be faster than thought
 	governorSteady = 1.2                  // later
+	governorNear   = 3 * time.Millisecond
 	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
 	governorFirst  = 256 << 10            // at least, until the speed is known
 )
@@ -44,8 +43,13 @@ const (
 func (g *governor) pass(n int) {
 	for {
 		g.mu.Lock()
-		waiting := g.line.waiting() + g.promised // several streams may ask at once
-		g.look(waiting)
+		now, ok := g.line.look()
+		if !ok || now.minRTT == 0 {
+			g.mu.Unlock()
+			return
+		}
+		waiting := now.waiting + g.promised // several streams may ask at once
+		g.look(now, waiting)
 		limit, best := g.limit, g.best
 		if !g.full {
 			limit = max(limit, governorFirst)
@@ -68,19 +72,15 @@ func (g *governor) pass(n int) {
 func (g *governor) wrote(n int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.promised -= int64(n)
+	g.promised = max(0, g.promised-int64(n))
 }
 
 // look updates the limit once in a round trip; g.mu is held.
-func (g *governor) look(waiting int64) {
+func (g *governor) look(s lineState, waiting int64) {
 	now := time.Now()
 	round := max(g.last.minRTT, 10*time.Millisecond)
 	passed := now.Sub(g.lastAt)
 	if passed < round {
-		return
-	}
-	s, ok := g.line.measure()
-	if !ok || s.minRTT == 0 {
 		return
 	}
 	old := g.last
@@ -88,7 +88,7 @@ func (g *governor) look(waiting int64) {
 	if old.minRTT == 0 || passed > 4*round { // too long ago to tell a speed
 		return
 	}
-	rate := float64(s.acked-old.acked) / passed.Seconds()
+	rate := float64(s.delivered-old.delivered) / passed.Seconds()
 	busy := g.limit > 0 && waiting > g.limit*3/4 // or the application had nothing to say
 	if !busy && rate <= g.best {
 		return
@@ -110,7 +110,7 @@ func (g *governor) look(waiting int64) {
 			g.full = true
 		}
 	}
-	holds := g.best * s.minRTT.Seconds()
+	holds := g.holds(s.minRTT)
 	switch {
 	case !g.full:
 		g.limit = max(g.limit, int64(governorStart*holds), governorFirst)
@@ -133,7 +133,14 @@ func (g *governor) learn(speed float64, minRTT time.Duration) {
 		return // it knows better
 	}
 	g.best, g.rates, g.full = speed, []float64{speed}, true
-	g.limit = int64(governorSteady*speed*minRTT.Seconds()) + int64(g.piece())
+	g.limit = int64(governorSteady*g.holds(minRTT)) + int64(g.piece())
+}
+
+// holds is how much of the best speed is on its way at a time. Between machines that are
+// close to each other that is next to nothing, and it would take more care than it is worth
+// not to have a short queue.
+func (g *governor) holds(minRTT time.Duration) float64 {
+	return g.best * max(minRTT, governorNear).Seconds()
 }
 
 // piece is how much should be written at once: a lot saves work, but on a slow line it

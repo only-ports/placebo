@@ -21,24 +21,23 @@ func newGovernor(c net.Conn) *governor {
 		return nil
 	}
 	k := kernelLine{raw}
-	if _, ok := k.measure(); !ok {
+	if _, ok := k.look(); !ok {
 		return nil
 	}
 	return &governor{line: k}
 }
 
-func (k kernelLine) waiting() int64 {
-	n := 0
-	_ = k.raw.Control(func(fd uintptr) { n, _ = unix.IoctlGetInt(int(fd), unix.SIOCOUTQ) })
-	return int64(n)
-}
-
-func (k kernelLine) measure() (lineState, bool) {
-	var info *unix.TCPInfo
+func (k kernelLine) look() (lineState, bool) {
+	var i *unix.TCPInfo
 	var ierr error
-	err := k.raw.Control(func(fd uintptr) { info, ierr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO) })
-	if err != nil || ierr != nil || info.Min_rtt == 0 || info.Min_rtt == ^uint32(0) {
-		return lineState{}, err == nil && ierr == nil
+	err := k.raw.Control(func(fd uintptr) { i, ierr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO) })
+	if err != nil || ierr != nil {
+		return lineState{}, false
 	}
-	return lineState{acked: info.Bytes_acked, minRTT: time.Duration(info.Min_rtt) * time.Microsecond}, true
+	if i.Min_rtt == ^uint32(0) { // nothing has been measured yet
+		i.Min_rtt = 0
+	}
+	onTheWay := max(0, int64(i.Unacked)+int64(i.Retrans)-int64(i.Sacked)-int64(i.Lost))
+	return lineState{waiting: onTheWay*int64(i.Snd_mss) + int64(i.Notsent_bytes), delivered: uint64(i.Delivered) * uint64(i.Snd_mss),
+		minRTT: time.Duration(i.Min_rtt) * time.Microsecond}, true
 }

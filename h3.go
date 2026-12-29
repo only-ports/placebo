@@ -361,9 +361,8 @@ func (s *sieve) first(number uint16) bool {
 // long time when a repeated packet is lost too. Up to some speed the work that QUIC makes
 // is no trouble even for a small server.
 const (
-	muchLost  = 0.015
-	judgeFrom = 1000      // packets
-	slowLine  = 150e6 / 8 // bytes per second
+	muchLost = 0.005
+	slowLine = 150e6 / 8 // bytes per second
 )
 
 // betterHere tells whether big transfers should stay in this connection.
@@ -372,7 +371,7 @@ func betterHere(q *quic.Conn) bool {
 		return true
 	}
 	s := q.ConnectionStats()
-	return s.PacketsSent > judgeFrom && float64(s.PacketsLost) > muchLost*float64(s.PacketsSent) && s.Bandwidth < slowLine
+	return s.LineLoss > muchLost && s.Bandwidth < slowLine
 }
 
 // h3Way is a connection of a client.

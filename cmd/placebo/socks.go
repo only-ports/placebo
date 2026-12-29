@@ -52,6 +52,8 @@ type proxy struct {
 func (p *proxy) report(err error) {
 	reason := placebo.ReasonOf(err)
 	switch reason {
+	case "":
+		return // the application has left
 	case placebo.ReasonForbidden, placebo.ReasonUnreachable, placebo.ReasonRefused, placebo.ReasonNoName, placebo.ReasonTimeout:
 		return // about a single address, the application learns it
 	}
