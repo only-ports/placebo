@@ -1,0 +1,47 @@
+package placebo
+
+import (
+	"net"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// useBBR helps on long lossy routes. It stays off where the kernel does not offer it.
+func useBBR(_, _ string, c syscall.RawConn) error {
+	return c.Control(func(fd uintptr) {
+		_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
+	})
+}
+
+// maxUnsent is how much may wait in the kernel behind what is already on its way.
+const maxUnsent = 64 << 10
+
+// maxSilence is how long the kernel waits for a client that has vanished. The usual
+// quarter of an hour would keep its streams open all that time.
+const maxSilence = 30 * time.Second
+
+// tune keeps megabytes of a download from standing in front of a call in
+// the same connection, and forgets clients that have vanished. Accepted connections
+// do not inherit this from a listener. A wrapped connection has to show the one inside
+// by a method NetConn.
+func tune(c net.Conn) {
+	for {
+		inside, ok := c.(interface{ NetConn() net.Conn }) // like tls.Conn
+		if !ok {
+			break
+		}
+		c = inside.NetConn()
+	}
+	t, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	if raw, err := t.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, maxUnsent)
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(maxSilence.Milliseconds()))
+		})
+	}
+}
