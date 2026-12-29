@@ -304,3 +304,26 @@ func TestSelfSigned(t *testing.T) {
 		t.Error("not renewed", err)
 	}
 }
+
+// A connection may wait for its first stream for long, the client asks it meanwhile
+// whether it still lives.
+func TestPingBeforeFirstStream(t *testing.T) {
+	w := newWorld(t, nil)
+	if err := w.pool.connect(false); err != nil {
+		t.Fatal(err)
+	}
+	w.pool.mu.Lock()
+	c := w.pool.carriers[0]
+	w.pool.mu.Unlock()
+	for range 3 {
+		if err := c.way.ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.roundTrip(t, echoServer(t), 1000); err != nil {
+		t.Error(err)
+	}
+	if n := w.paths[0].conns.Load(); n != 1 {
+		t.Errorf("%d connections", n)
+	}
+}

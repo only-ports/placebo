@@ -35,7 +35,7 @@ type front struct {
 	window   int64    // that the client has given to the connection
 
 	mu       sync.Mutex
-	owed     int           // answers to settings that the usual server has not sent yet
+	owed     int           // answers to settings and pings that the usual server has not sent yet
 	settled  chan struct{} // closed when there are none
 	taken    bool
 	outgoing h2Scanner
@@ -103,7 +103,7 @@ func (f *front) look() {
 	for len(b) >= h2Head {
 		size, kind, flags := int(b[0])<<16|int(b[1])<<8|int(b[2]), b[3], b[4]
 		id := binary.BigEndian.Uint32(b[5:]) & h2MaxWindow
-		if size > h2MaxFrame || kind != h2Settings && kind != h2WindowUpdate && kind != h2Headers || kind == h2Headers && flags&h2EndHeaders == 0 {
+		if size > h2MaxFrame || kind != h2Settings && kind != h2WindowUpdate && kind != h2Ping && kind != h2Headers || kind == h2Headers && flags&h2EndHeaders == 0 {
 			stranger()
 			return
 		}
@@ -125,6 +125,8 @@ func (f *front) look() {
 			return
 		case kind == h2Settings && flags&h2End == 0:
 			f.settings = append(f.settings, append([]byte(nil), p...))
+			f.owe()
+		case kind == h2Ping && flags&h2End == 0: // the connection was opened long before its first request
 			f.owe()
 		case kind == h2WindowUpdate && id == 0 && size == 4:
 			f.window += int64(binary.BigEndian.Uint32(p) & h2MaxWindow)
@@ -151,7 +153,7 @@ func headersOf(flags byte, p []byte) ([]hpack.HeaderField, bool) {
 	return fields, err == nil
 }
 
-// owe notes that the server has to answer to settings.
+// owe notes that the server has to answer to settings or a ping.
 func (f *front) owe() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -188,7 +190,7 @@ func (f *front) Write(p []byte) (int, error) {
 	}
 	n, err := f.Conn.Write(p)
 	f.outgoing.scan(p[:n], func(kind, flags byte) {
-		if kind == h2Settings && flags&h2End != 0 && f.owed > 0 {
+		if (kind == h2Settings || kind == h2Ping) && flags&h2End != 0 && f.owed > 0 {
 			if f.owed--; f.owed == 0 {
 				close(f.settled)
 				f.settled = nil
