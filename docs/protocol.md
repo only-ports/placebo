@@ -3,26 +3,33 @@
 This page is enough to write a client or a server from scratch. The exact bytes of everything described here are in
 [testdata/protocol.json](../testdata/protocol.json).
 
-The current version is **1**. Until the first stable release it may still change.
+The current version is **2**. Until the first stable release it may still change.
 
 ## Overview
 
 A client opens an ordinary HTTPS connection to an ordinary website. Inside of it every proxied TCP connection or UDP flow
-is one HTTP/2 stream: a `POST` request whose body carries data to the target and whose response carries data back. The
-request holds a signed cookie. Whoever has no key, or sends anything unexpected, gets the website.
+is one stream of HTTP/2 or HTTP/3: a `POST` request whose body carries data to the target and whose response carries data
+back. The request holds a signed cookie. Whoever has no key, or sends anything unexpected, gets the website.
+
+A lost packet or a full queue holds up everything in the same TCP connection. So a client keeps two connections: one for
+everything, by HTTP/3 where the network lets it through, and one for big transfers. A stream that turns out to be a big
+transfer [moves](#going-on-in-another-connection) from the first to the second without the application noticing.
 
 Numbers are big-endian. "Base64" means the URL-safe alphabet without padding.
 
 ## Connection
 
-- TLS 1.3 with `h2` chosen by ALPN. Requests in early data (0-RTT) are not allowed.
+- HTTP/2 over TLS 1.3 with `h2` chosen by ALPN, or HTTP/3 with `h3`. A server that speaks HTTP/3 should do so on the same
+  port number and tell about it with `Alt-Svc`, like any website. Requests in early data (0-RTT) are not allowed.
 - The client checks the certificate **before** it sends a request. Either the usual way, by the certificate authorities and
   the server name, or by a *pin*: SHA-256 of the SubjectPublicKeyInfo of the server certificate. With a pin nothing else
   about the certificate matters, so it can be renewed as long as its key stays.
-- Both sides take a *binding* from the TLS connection: 32 bytes of exported keying material (RFC 8446, section 7.5) with
+- Both sides take a *binding* from the TLS connection, which in HTTP/3 is the one inside of QUIC: 32 bytes of exported keying material (RFC 8446, section 7.5) with
   the label `EXPORTER-placebo` and an empty context. A signature made for one connection is worth nothing on another, so
   a copied request can not be replayed and clocks do not matter. It also means that nothing between the client and the
   server may end TLS: no CDN and no web server in front.
+- In HTTP/2 the first request of a connection decides whether it is one of a client. A server may give a connection that has
+  begun with anything else to the website for good.
 - A connection belongs to the first key whose signature was right on it, even if the request was then refused. A request with
   another key is treated like one without.
 
@@ -38,9 +45,9 @@ is Base64 of:
 
 | Bytes | Field |
 |---|---|
-| 1 | version of the protocol, `1` |
+| 1 | version of the protocol, `2` |
 | 8 | key id |
-| 1 | kind: `1` TCP, `2` UDP, `3` check |
+| 1 | kind: `1` TCP, `2` UDP, `3` check, `4` going on |
 | 2 | port of the target |
 | 1 | length of the host |
 | 0-253 | host: a domain name, an IPv4 address or an IPv6 address without brackets, in ASCII |
@@ -55,6 +62,7 @@ know if the number is below 128, and answers with code `3` if it is 128 or above
 | Option | Value |
 |---|---|
 | `1` | for a check: how many bytes to send back, 4 bytes, at most 1048576 |
+| `2` | for TCP and for going on: the name of the stream, 16 bytes |
 
 In a request for TCP or UDP the port is not zero and the host is an IP address without a zone or a name made of letters,
 digits, `.`, `-` and `_`. Anything else is malformed.
@@ -64,7 +72,7 @@ for in data frames and ends the stream. Without option `1` that is none, and mor
 
 ## Answer
 
-The server first decides who is asking. The request goes to the website as it is if it did not come by HTTP/2 over TLS 1.3, if
+The server first decides who is asking. The request goes to the website as it is if it did not come by HTTP/2 over TLS 1.3 or by HTTP/3, if
 the method is not `POST`, if the cookie is missing, broken or shorter than 41 bytes, or if the key is not known or the
 signature is wrong. For a stranger this must look like any other
 visit, also by the time it takes.
@@ -121,7 +129,9 @@ breaks the stream.
 request body means that the client has nothing more to send, and the response goes on. The end of the response means that the
 target has nothing more to send and ends the whole stream: what the client sends after that is lost.
 
-**UDP.** Every data frame is one datagram, an empty one too. Datagrams that do not fit into a frame are dropped.
+**UDP.** Every data frame is one datagram, an empty one too. In HTTP/3 both sides should send a datagram as an HTTP datagram
+of the request (RFC 9297) instead if it fits into a packet: then it is not repeated when it is lost and does not hold up the
+others. A receiver takes both. Datagrams that do not fit into a frame are dropped.
 A flow ends when the client ends the request body, and answers still on the way are lost then. A server also ends a flow after
 a while without datagrams, two minutes by default.
 
@@ -132,6 +142,7 @@ not know.
 |---|---|
 | `0` | nothing, a frame made only for its padding |
 | `1` | the stream is broken and nothing follows. The next byte is a code from the table of answers |
+| `2` | this direction goes on in another connection, see [below](#going-on-in-another-connection) |
 
 A stream that was reset or whose body ends inside a frame is broken too. A broken stream must not look like a clean end to
 anybody: the client resets the connection of the application, and the server the connection to the target. A server that
@@ -141,7 +152,25 @@ meets a wrong frame says so with a control frame of type `1` before it ends the 
 
 A client may send frames right after the request. The request may have to be repeated on another connection, so only what is
 harmless to receive twice should go this early. In practice that is the TLS ClientHello of the application, which saves a
-round trip for every HTTPS site.
+round trip for every HTTPS site, and the first datagrams of a UDP flow, which saves one for every question to a name server.
+In HTTP/3 datagrams before the answer go in frames, because the server may not know yet what a loose one belongs to.
+
+### Going on in another connection
+
+A client that wants to be able to move a TCP stream gives it a name in option `2`: 16 random bytes, not all of them zero. The
+name is good for the key that has opened the stream, and only while the stream is open.
+
+To move the stream, the client sends a request of kind `4` with the same name through another connection of the same key. The
+port and the length of the host are zero. The server answers with code `0` if both directions may go on there, and with any
+other code if the stream stays where it is. A stream can move once. Nobody may move without such an answer.
+
+After that each side, when it is ready, sends a control frame of type `2` in the old stream as the last one of its direction,
+ends that direction and goes on with frames in the new stream. The other side reads the old stream up to that frame and then
+the new one, whichever comes first. The two directions do not wait for each other. An end of the old stream *without* such a
+frame means what it always does. What ends the new stream ends all of it.
+
+When to move is up to the client. A good moment is when a direction has carried 256 KB without a pause. A server may refuse
+to take a stream from HTTP/3 to HTTP/2 if its kernel can not send well over TCP where packets are lost.
 
 ### Padding
 
@@ -162,7 +191,7 @@ that both sides speak, or tells the user which side is too old.
 A server is handed over as one line:
 
 ```
-placebo://KEY@HOST:PORT?sni=NAME&pin=PIN&at=HOST:PORT&fp=BROWSER#TITLE
+placebo://KEY@HOST:PORT?sni=NAME&pin=PIN&h3=HOST:PORT&at=HOST:PORT&fp=BROWSER#TITLE
 ```
 
 | Part | Meaning |
@@ -171,6 +200,7 @@ placebo://KEY@HOST:PORT?sni=NAME&pin=PIN&at=HOST:PORT&fp=BROWSER#TITLE
 | `HOST:PORT` | the address of the server. An IPv6 address stands in brackets, the port is 443 if it is left out |
 | `sni` | the server name, the same as `HOST` if it is left out. A link to an IP address should always have it |
 | `pin` | Base64 of the pin. Without it the certificate is checked the usual way |
+| `h3` | an address for HTTP/3 written like `HOST:PORT`, may be repeated. Without it the server speaks only HTTP/2 |
 | `at` | one more address of the same server, written like `HOST:PORT`, may be repeated, better ones come first |
 | `fp` | the browser to look like: `chrome`, `firefox` or `auto`. Unknown names and no name mean `auto` |
 | `TITLE` | a name for people, percent-encoded |

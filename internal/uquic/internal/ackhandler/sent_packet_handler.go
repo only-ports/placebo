@@ -1020,6 +1020,12 @@ func (h *sentPacketHandler) TimeUntilSend() monotime.Time {
 	return h.congestion.TimeUntilSend(h.bytesInFlight)
 }
 
+func (h *sentPacketHandler) SetLineSpeed(known func() float64) {
+	if c, ok := h.congestion.(interface{ SetLineSpeed(func() float64) }); ok {
+		c.SetLineSpeed(known)
+	}
+}
+
 func (h *sentPacketHandler) AppLimited() {
 	if c, ok := h.congestion.(interface{ OnAppLimited(protocol.ByteCount) }); ok {
 		c.OnAppLimited(h.bytesInFlight)

@@ -26,6 +26,8 @@ type SentPacketHandler interface {
 	SetMaxDatagramSize(count protocol.ByteCount)
 	// AppLimited tells that there is nothing to send though the window allows it.
 	AppLimited()
+	// SetLineSpeed gives the congestion control a source of knowledge about the line.
+	SetLineSpeed(func() float64)
 
 	// only to be called once the handshake is complete
 	QueueProbePacket(protocol.EncryptionLevel) bool /* was a packet queued */

@@ -18,17 +18,41 @@ type flow struct {
 	in  frameReader
 	out frameWriter
 
-	mu    sync.Mutex
-	pipes []pipe
-	over  bool
-	done  chan struct{} // closed at the end
+	mu       sync.Mutex
+	pipes    []pipe
+	promised bool // the other side may move
+	over     bool
+	done     chan struct{} // closed at the end
 }
 
 func newFlow(p pipe) *flow {
 	f := &flow{pipes: []pipe{p}, done: make(chan struct{})}
-	f.in.from, f.in.move = p, make(chan source, 1)
+	f.in.from, f.in.move, f.in.mayMove = p, make(chan source, 1), f.mayMove
 	f.out.to, f.out.move = p, make(chan sender, 1)
 	return f
+}
+
+// promise lets the other side move, which works once. goOn has to follow, or refuse.
+func (f *flow) promise() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.over || f.promised {
+		return false
+	}
+	f.promised = true
+	return true
+}
+
+func (f *flow) refuse() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.promised = false
+}
+
+func (f *flow) mayMove() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.promised
 }
 
 // goOn lets both directions move to another pipe, each when it is ready. That works once.

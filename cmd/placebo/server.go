@@ -35,6 +35,7 @@ func runInit(_ context.Context, args []string, out io.Writer) error {
 	domain := c.String("domain", "", "a domain that leads to the server, for a certificate from Let's Encrypt")
 	name := c.String("name", "www.example.org", "without a domain: the name of the site that an observer sees")
 	ports := c.String("ports", "443,8443", "ports to listen on; when one is blocked, clients go on to the next")
+	http3 := c.Bool("http3", true, "listen for HTTP/3 on the same ports of UDP: faster where packets are lost")
 	rest, err := c.parse(args)
 	if err != nil {
 		return err
@@ -57,6 +58,7 @@ func runInit(_ context.Context, args []string, out io.Writer) error {
 	for _, p := range list {
 		cfg.Listen = append(cfg.Listen, ":"+p)
 	}
+	cfg.HTTP3 = *http3
 	a := access{Name: "first", Key: placebo.NewKey()}
 	cfg.Access = []access{a}
 	l, err := cfg.link(a)
@@ -239,7 +241,7 @@ func runServer(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	defer s.Close()
-	errs := make(chan error, len(cfg.Listen))
+	errs := make(chan error, 2*len(cfg.Listen))
 	for i, a := range cfg.Listen {
 		ln, err := placebo.ListenTCP(ctx, a)
 		if err != nil {
@@ -250,6 +252,15 @@ func runServer(ctx context.Context, args []string, out io.Writer) error {
 			say(out, "BBR is off, so downloads on long routes may be slow. The page docs/server.md tells how to turn it on")
 		}
 		go func() { errs <- s.Serve(ln) }()
+		if cfg.HTTP3 {
+			_, port, _ := net.SplitHostPort(ln.Addr().String())
+			host, _, _ := net.SplitHostPort(a)
+			packets, err := net.ListenPacket("udp", net.JoinHostPort(host, port))
+			if err != nil {
+				return err
+			}
+			go func() { errs <- s.ServeQUIC(packets) }()
+		}
 	}
 	go followAccess(ctx, *path, s, out)
 	select {

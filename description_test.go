@@ -39,12 +39,14 @@ const (
 	kindTCP   = 1
 	kindUDP   = 2
 	kindCheck = 3
+	kindGoOn  = 4
 
 	frameData    = 0
 	frameControl = 1
 
 	controlNothing = 0
 	controlBroken  = 1
+	controlMoved   = 2
 
 	maxContent = 16380
 )
@@ -205,6 +207,8 @@ type frameReader struct {
 	body io.Reader
 	code int         // why the other side has broken the stream, if it said so
 	seen []frameSize // all frames so far
+
+	mayMove, moved bool // the other side goes on in another connection
 }
 
 // next returns the content of the next data frame, and io.EOF only after a clean end.
@@ -238,6 +242,11 @@ func (r *frameReader) next() ([]byte, error) {
 				r.code = int(content[1])
 			}
 			return nil, errBroken
+		case content[0] == controlMoved:
+			if !r.mayMove {
+				return nil, errBroken
+			}
+			r.moved = true
 		}
 	}
 }
@@ -933,7 +942,7 @@ type vectors struct {
 		Name, Text                    string
 		Valid                         bool
 		Key, SNI, Pin, Browser, Title string
-		Addresses                     []string
+		Addresses, H3                 []string
 	}
 }
 
@@ -983,7 +992,7 @@ func TestVectorsRequests(t *testing.T) {
 			t.Errorf("%s: got %+v, %v instead of code %d", r.Name, answer, err, r.Code)
 			continue
 		}
-		if r.Code == 0 && r.Kind != kindCheck {
+		if r.Code == 0 && r.Kind < kindCheck {
 			network := map[byte]string{kindTCP: "tcp", kindUDP: "udp"}[r.Kind]
 			want := network + " " + net.JoinHostPort(*r.Host, strconv.Itoa(int(r.Port)))
 			if got := <-dialed; got != want {
@@ -1083,9 +1092,68 @@ func TestVectorsLinks(t *testing.T) {
 		if len(pin) == 0 {
 			pin = make([]byte, 32)
 		}
-		if got.Key.Encode() != l.Key || !slices.Equal(got.Addresses, l.Addresses) || got.Name != l.SNI ||
+		if got.Key.Encode() != l.Key || !slices.Equal(got.Addresses, l.Addresses) || !slices.Equal(got.QUIC, l.H3) || got.Name != l.SNI ||
 			!bytes.Equal(got.Pin[:], pin) || got.Browser != l.Browser || got.Title != l.Title {
 			t.Errorf("%s: got %q %q %x %q %q", l.Name, got.Addresses, got.Name, got.Pin[:], got.Browser, got.Title)
+		}
+	}
+}
+
+func TestDescribedGoingOn(t *testing.T) {
+	server := serve(t, nil)
+	first, second := server.connect(t), server.connect(t)
+	name := option{2, bytes.Repeat([]byte{9}, 16)}
+	h, p := host(echoTCP(t))
+	old := first.mustOpen(t, requestMessage(server.key, kindTCP, h, p, name))
+	old.mustEcho(t, "before")
+
+	old.mayMove = true
+	fresh := second.mustOpen(t, requestMessage(server.key, kindGoOn, "", 0, name))
+	// Until this side is ready, it goes on in the old stream.
+	if err := old.send([]byte("between")); err != nil {
+		t.Fatal(err)
+	}
+	old.request.Write(appendFrame(nil, frameControl, []byte{controlMoved}, 20))
+	old.closeWrite()
+	if err := fresh.send([]byte(" and after")); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	in, moved := old.frameReader, false
+	for len(got) < len("between and after") {
+		content, err := in.next()
+		if err == io.EOF && !moved && in.moved {
+			in, moved = fresh.frameReader, true
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%q, then %v", got, err)
+		}
+		got = append(got, content...)
+	}
+	if string(got) != "between and after" || !moved {
+		t.Errorf("%q, moved %v", got, moved)
+	}
+	fresh.closeWrite()
+	if rest, err := fresh.readAll(); err != nil || len(rest) > 0 {
+		t.Errorf("%q, %v at the end", rest, err)
+	}
+
+	for what, message := range map[string][]byte{
+		"a stream that has moved": requestMessage(server.key, kindGoOn, "", 0, name),
+		"an unknown name":         requestMessage(server.key, kindGoOn, "", 0, option{2, bytes.Repeat([]byte{8}, 16)}),
+	} {
+		if _, answer, err := second.open(timeout(t), message); err != nil || answer.code == 0 {
+			t.Errorf("%s: %+v, %v", what, answer, err)
+		}
+	}
+	for what, message := range map[string][]byte{
+		"no name":      requestMessage(server.key, kindGoOn, "", 0),
+		"a short name": requestMessage(server.key, kindGoOn, "", 0, option{2, []byte{1}}),
+		"a host":       requestMessage(server.key, kindGoOn, "a.test", 1, name),
+	} {
+		if _, answer, err := second.open(timeout(t), message); err != nil || answer.code != 4 {
+			t.Errorf("%s: %+v, %v", what, answer, err)
 		}
 	}
 }

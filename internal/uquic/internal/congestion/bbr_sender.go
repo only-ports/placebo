@@ -30,7 +30,8 @@ type bbrSender struct {
 	inFlight      protocol.ByteCount
 	sent          packetRing
 
-	bw         maxFilter // bytes per second over the last rounds
+	bw         maxFilter      // bytes per second over the last rounds
+	known      func() float64 // the speed of the line if somebody else knows it, may be nil
 	round      int64
 	roundEnd   protocol.ByteCount // the round is over when a packet sent after it is acknowledged
 	roundStart bool
@@ -88,7 +89,16 @@ func NewBBRSender(rtt *utils.RTTStats, mss protocol.ByteCount) SendAlgorithmWith
 		cwnd: bbrInitialWindow * mss, bw: maxFilter{window: 10}, extra: maxFilter{window: 10}}
 }
 
-func (b *bbrSender) bandwidth() float64 { return b.bw.get() }
+// bandwidth is what the line can do, not only what this connection has got of it.
+func (b *bbrSender) bandwidth() float64 {
+	if b.known != nil {
+		return max(b.bw.get(), b.known())
+	}
+	return b.bw.get()
+}
+
+// SetLineSpeed gives the sender a source of knowledge about the line, in bytes per second.
+func (b *bbrSender) SetLineSpeed(known func() float64) { b.known = known }
 
 // pacingRate is in bytes per second.
 func (b *bbrSender) pacingRate() float64 {
@@ -194,7 +204,7 @@ func (b *bbrSender) endRound(limited bool) {
 		b.filled = true
 		return
 	}
-	if bw := b.bandwidth(); bw >= b.fullBW*1.25 {
+	if bw := b.bw.get(); bw >= b.fullBW*1.25 {
 		b.fullBW, b.fullBWCount = bw, 0
 	} else if b.fullBWCount++; b.fullBWCount >= 3 {
 		b.filled = true
@@ -209,7 +219,7 @@ func (b *bbrSender) sample(p sentPacket, now monotime.Time) {
 		return
 	}
 	bw := float64(b.delivered-p.delivered) / d.Seconds()
-	if !p.limited || bw > b.bandwidth() {
+	if !p.limited || bw > b.bw.get() {
 		b.bw.add(b.round, bw)
 	}
 }

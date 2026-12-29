@@ -399,10 +399,15 @@ func (s *Server) goOn(p pipe, access Access, req request, answer func(error) boo
 		answer(&Error{Reason: ReasonUnsupported}) // it is better off where it is
 		return
 	}
+	if !f.promise() {
+		answer(&Error{Reason: ReasonFailed})
+		return
+	}
 	if st, ok := p.(interface{ later() }); ok {
 		st.later()
 	}
 	if answer(nil) && f.goOn(p) {
+		together(f.pipes[0], p)
 		<-f.done
 	}
 }

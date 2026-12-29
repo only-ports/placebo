@@ -37,7 +37,7 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 			state := q.ConnectionState().TLS
 			v.binding, _ = state.ExportKeyingMaterial(bindingLabel, nil, bindingSize)
 			context.AfterFunc(q.Context(), func() { v.Close() })
-			return context.WithValue(ctx, visitorKey{}, v)
+			return context.WithValue(context.WithValue(ctx, visitorKey{}, v), quicKey{}, q)
 		}}
 	if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
 		value := `h3=":` + strconv.Itoa(a.Port) + `"; ma=2592000`
@@ -49,7 +49,10 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 	return h.Serve(c)
 }
 
-type visitorKey struct{}
+type (
+	visitorKey struct{}
+	quicKey    struct{}
+)
 
 // quicTLS makes a config of the usual one: QUIC has a TLS of its own here.
 func quicTLS(c *tls.Config) *utls.Config {
@@ -102,7 +105,8 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 		s.ServeHTTP(w, r)
 		return
 	}
-	p := &h3Pipe{}
+	q, _ := r.Context().Value(quicKey{}).(*quic.Conn)
+	p := &h3Pipe{quic: q}
 	var once sync.Once
 	defer p.cancel()
 	s.serve(r.Context(), p, access, v.binding, sealed, func(cookie string, end bool) error {
@@ -131,8 +135,11 @@ type h3Stream interface {
 type h3Pipe struct {
 	ioPipe
 	s        h3Stream
+	quic     *quic.Conn
 	finished atomic.Bool
 }
+
+func (p *h3Pipe) connection() *quic.Conn { return p.quic }
 
 func (p *h3Pipe) start(s h3Stream) {
 	p.s = s
@@ -158,6 +165,20 @@ func (p *h3Pipe) cancel() {
 }
 
 func (p *h3Pipe) loose() looseDatagrams { return p.s }
+
+// together tells the connection of one pipe how fast the line is, which a big transfer in
+// the other one has found out. Next to that it could not measure it, and a page would
+// come through slowly.
+func together(small, big pipe) {
+	a, ok := small.(interface{ connection() *quic.Conn })
+	b, ok2 := big.(*h2Stream)
+	if !ok || !ok2 {
+		return
+	}
+	if q := a.connection(); q != nil {
+		q.SetLineSpeed(b.h.speed)
+	}
+}
 
 // looseDatagrams may be lost or change places.
 type looseDatagrams interface {
@@ -288,7 +309,7 @@ func (w *h3Way) open(cookie string) (asked, error) {
 	if err := s.SendRequestHeader(r); err != nil {
 		return nil, err
 	}
-	p := &h3Asked{stream: s}
+	p := &h3Asked{h3Pipe: h3Pipe{quic: w.quic}, stream: s}
 	p.start(s)
 	return p, nil
 }

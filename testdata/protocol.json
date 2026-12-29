@@ -74,6 +74,56 @@
       "code": 0
     },
     {
+      "name": "TCP with a name for the stream",
+      "version": 2,
+      "kind": 1,
+      "port": 443,
+      "host": "example.com",
+      "options": [
+        {
+          "number": 2,
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+        }
+      ],
+      "message": "020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d020010c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef0101bb0b6578616d706c652e636f6d020010c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "signature": "8142491cf42aab04d4326057242fbce8051827b4fd43c35a2fc5c8f97e32ea4e",
+      "cookie": "AgpMChX6XhDvAQG7C2V4YW1wbGUuY29tAgAQwMHCw8TFxsfIycrLzM3Oz4FCSRz0KqsE1DJgVyQvvOgFGCe0_UPDWi_FyPl-MupO",
+      "code": 0
+    },
+    {
+      "name": "going on",
+      "note": "refused, because no stream is called so",
+      "version": 2,
+      "kind": 4,
+      "port": 0,
+      "host": "",
+      "options": [
+        {
+          "number": 2,
+          "value": "cfcecdcccbcac9c8c7c6c5c4c3c2c1c0"
+        }
+      ],
+      "message": "020a4c0a15fa5e10ef04000000020010cfcecdcccbcac9c8c7c6c5c4c3c2c1c0",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef04000000020010cfcecdcccbcac9c8c7c6c5c4c3c2c1c0",
+      "signature": "c0421dba0e35186620fd981da45345a937112b1cb35ec0898de309cd134fb280",
+      "cookie": "AgpMChX6XhDvBAAAAAIAEM_OzczLysnIx8bFxMPCwcDAQh26DjUYZiD9mB2kU0WpNxErHLNewImN4wnNE0-ygA",
+      "code": 11
+    },
+    {
+      "name": "malformed: going on without a name",
+      "version": 2,
+      "kind": 4,
+      "port": 0,
+      "host": "",
+      "options": [],
+      "message": "020a4c0a15fa5e10ef04000000",
+      "signed": "706c616365626f2072657175657374808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f020a4c0a15fa5e10ef04000000",
+      "signature": "0e252a8900689f1985acbd369968c82e0e6f0d502b04912ee945d48fb2e216fb",
+      "cookie": "AgpMChX6XhDvBAAAAA4lKokAaJ8Zhay9NployC4Obw1QKwSRLulF1I-y4hb7",
+      "code": 4
+    },
+    {
       "name": "unknown option that may be skipped",
       "version": 2,
       "kind": 1,
@@ -155,14 +205,14 @@
     {
       "name": "connected",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 0,
       "details": "",
-      "message": "010100",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010100",
-      "signature": "f8e42f54d2285726db6815903f985c4182839cea28c02fe1dae8e572a5cbb619",
-      "cookie": "AQEA-OQvVNIoVybbaBWQP5hcQYKDnOoowC_h2ujlcqXLthk",
+      "message": "020200",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52020200",
+      "signature": "123aa5e38452f23acac699e82544506e0e6b39bb16d25c4b2b79f201a6446fc0",
+      "cookie": "AgIAEjql44RS8jrKxpnoJURQbg5rObsW0lxLK3nyAaZEb8A",
       "valid": true
     },
     {
@@ -181,85 +231,85 @@
     {
       "name": "access has ended",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 2,
       "details": "000000006955b900",
       "ended": 1767225600,
-      "message": "010102000000006955b900",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010102000000006955b900",
-      "signature": "1159bc81a2da699f536e3d6090308ac549b7b865d13c80b390d248ef513920b9",
-      "cookie": "AQECAAAAAGlVuQARWbyBotppn1NuPWCQMIrFSbe4ZdE8gLOQ0kjvUTkguQ",
+      "message": "020202000000006955b900",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52020202000000006955b900",
+      "signature": "3a08adf8af225e9a64942d003fe71ea71f55e28643a2b894ba8c2723c94e42d2",
+      "cookie": "AgICAAAAAGlVuQA6CK34ryJemmSULQA_5x6nH1XihkOiuJS6jCcjyU5C0g",
       "valid": true
     },
     {
       "name": "target refused the connection",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 7,
       "details": "",
-      "message": "010107",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010107",
-      "signature": "8f5851b5a0b682bde1797b08cf208b6ddd1bd8edf96093af528e9ef5546ba4d0",
-      "cookie": "AQEHj1hRtaC2gr3heXsIzyCLbd0b2O35YJOvUo6e9VRrpNA",
+      "message": "020207",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52020207",
+      "signature": "20294d989d2c26108ebddd42f16991f820e0cbfd71e9ec78550c8480834c3bf2",
+      "cookie": "AgIHIClNmJ0sJhCOvd1C8WmR-CDgy_1x6ex4VQyEgINMO_I",
       "valid": true
     },
     {
       "name": "unknown code",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 200,
       "details": "",
       "note": "a refusal like any other",
-      "message": "0101c8",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb520101c8",
-      "signature": "1fcf573315d38d449eea32646dd9eb42ec45cfe14fb7113446e50426a6adfdd0",
-      "cookie": "AQHIH89XMxXTjUSe6jJkbdnrQuxFz-FPtxE0RuUEJqat_dA",
+      "message": "0202c8",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb520202c8",
+      "signature": "8a3066f5de7ec367215a937313cbdaa6b730e86995e73ee8a1d6354fb45cc795",
+      "cookie": "AgLIijBm9d5-w2chWpNzE8vaprcw6GmV5z7oodY1T7Rcx5U",
       "valid": true
     },
     {
       "name": "extra bytes instead of no details",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 0,
       "details": "010203",
       "note": "the extra bytes are ignored",
-      "message": "010100010203",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010100010203",
-      "signature": "f38a66b44e3a187b5dc7878c44cfda3047a8927a1a80964794c30d3d8493ab02",
-      "cookie": "AQEAAQID84pmtE46GHtdx4eMRM_aMEeoknoagJZHlMMNPYSTqwI",
+      "message": "020200010203",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52020200010203",
+      "signature": "e744c5f4cdca682fffe9ab5e7245cab135b3a10073a943ffcf4d6b289b1b3e3b",
+      "cookie": "AgIAAQID50TF9M3KaC__6ateckXKsTWzoQBzqUP_z01rKJsbPjs",
       "valid": true
     },
     {
       "name": "extra bytes after the details",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 2,
       "details": "000000006955b900010203",
       "ended": 1767225600,
       "note": "the extra bytes are ignored",
-      "message": "010102000000006955b900010203",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52010102000000006955b900010203",
-      "signature": "6867694a8f85a4b47240d71f320e652c28ec59b0df841478272bbd2e508f9b6f",
-      "cookie": "AQECAAAAAGlVuQABAgNoZ2lKj4WktHJA1x8yDmUsKOxZsN-EFHgnK70uUI-bbw",
+      "message": "020202000000006955b900010203",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f80d5fb7b11e3388027e6da5cbc694fb3ae57588220adecc13c5093fec53dbb52020202000000006955b900010203",
+      "signature": "8089ab266dbd1bcf60412787f178a322336db09851361d18c37972754c2c2fed",
+      "cookie": "AgICAAAAAGlVuQABAgOAiasmbb0bz2BBJ4fxeKMiM22wmFE2HRjDeXJ1TCwv7Q",
       "valid": true
     },
     {
       "name": "answer to another request",
       "request": "TCP to a name",
-      "newest": 1,
-      "oldest": 1,
+      "newest": 2,
+      "oldest": 2,
       "code": 0,
       "details": "",
       "note": "signed for the request \"check\", so it must not be used",
-      "message": "010100",
-      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f1dfd749dc96a17a35c15578313c7c9d57054b6f640cd81b3810f4179a46bbb41010100",
-      "signature": "63e355407ffb6b5e3bf11a82ee3ff9fa62daec541a3d0e964a45e70a92ae650f",
-      "cookie": "AQEAY-NVQH_7a1478RqC7j_5-mLa7FQaPQ6WSkXnCpKuZQ8",
+      "message": "020200",
+      "signed": "706c616365626f20616e73776572808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f1dfd749dc96a17a35c15578313c7c9d57054b6f640cd81b3810f4179a46bbb41020200",
+      "signature": "c1bf69d2fc4a04b3ffc1089c01d4d607f5f5c164c0e0e135529c18781fa8f5f3",
+      "cookie": "AgIAwb9p0vxKBLP_wQicAdTWB_X1wWTA4OE1UpwYeB-o9fM",
       "valid": false
     }
   ],
@@ -307,6 +357,12 @@
       "code": 6
     },
     {
+      "name": "control: moved",
+      "bytes": "4001000302aaaaaa",
+      "note": "without a request to go on elsewhere",
+      "result": "invalid"
+    },
+    {
       "name": "control of an unknown type",
       "bytes": "4004000063616263",
       "result": "skip"
@@ -331,12 +387,15 @@
   "links": [
     {
       "name": "full",
-      "text": "placebo://AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8@192.0.2.1:8443?sni=example.com&pin=QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8&at=192.0.2.2:443&fp=firefox#Home%20server",
+      "text": "placebo://AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8@192.0.2.1:8443?sni=example.com&pin=QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8&h3=192.0.2.1:8443&at=192.0.2.2:443&fp=firefox#Home%20server",
       "valid": true,
       "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
       "addresses": [
         "192.0.2.1:8443",
         "192.0.2.2:443"
+      ],
+      "h3": [
+        "192.0.2.1:8443"
       ],
       "sni": "example.com",
       "pin": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
@@ -351,6 +410,7 @@
       "addresses": [
         "example.com:443"
       ],
+      "h3": [],
       "sni": "example.com",
       "pin": "",
       "browser": "auto",
@@ -366,6 +426,7 @@
         "192.0.2.2:8443",
         "[2001:db8::2]:443"
       ],
+      "h3": [],
       "sni": "example.com",
       "pin": "",
       "browser": "auto",
@@ -379,6 +440,7 @@
       "addresses": [
         "[2001:db8::1]:443"
       ],
+      "h3": [],
       "sni": "example.com",
       "pin": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
       "browser": "auto",
@@ -392,6 +454,7 @@
       "addresses": [
         "example.com:443"
       ],
+      "h3": [],
       "sni": "example.com",
       "pin": "",
       "browser": "auto",
@@ -405,6 +468,7 @@
       "addresses": [
         "example.com:443"
       ],
+      "h3": [],
       "sni": "example.com",
       "pin": "",
       "browser": "chrome",

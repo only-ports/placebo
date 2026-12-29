@@ -12,10 +12,11 @@ import json
 import pathlib
 
 KEY = bytes(range(32))
+NAME = bytes(range(0xC0, 0xD0))
 BINDING = bytes(range(0x80, 0xA0))
 PIN = bytes(range(0x40, 0x60))
 
-TCP, UDP, CHECK = 1, 2, 3
+TCP, UDP, CHECK, GOING_ON = 1, 2, 3, 4
 DATA, CONTROL = 0, 1
 
 
@@ -81,6 +82,9 @@ REQUESTS = [
     usual("TCP to an IPv4 address", 0, TCP, 80, "192.0.2.1"),
     usual("UDP to an IPv6 address", 0, UDP, 53, "2001:db8::1"),
     usual("check", 0, CHECK, 0, "", [(1, number(100000, 4))], "the answer carries 100000 zero bytes"),
+    usual("TCP with a name for the stream", 0, TCP, 443, "example.com", [(2, NAME)]),
+    usual("going on", 11, GOING_ON, 0, "", [(2, NAME[::-1])], "refused, because no stream is called so"),
+    usual("malformed: going on without a name", 4, GOING_ON, 0, ""),
     usual("unknown option that may be skipped", 0, TCP, 443, "example.com", [(127, b"abc")]),
     usual("unknown option that is required", 3, TCP, 443, "example.com", [(128, b"abc")]),
     request(
@@ -106,7 +110,7 @@ REQUESTS = [
 # Answers
 
 
-def answer(name, code, newest=1, oldest=1, details=b"", valid=True, to="TCP to a name", bound=None, **fields):
+def answer(name, code, newest=2, oldest=2, details=b"", valid=True, to="TCP to a name", bound=None, **fields):
     by_name = {r["name"]: r for r in REQUESTS}
     message = number(newest, 1) + number(oldest, 1) + number(code, 1) + details
     signed, signature = sign(
@@ -191,6 +195,7 @@ FRAMES = [
     ),
     frame("control: nothing", "skip", whole(CONTROL, b"\x00", b"\xaa" * 7)),
     frame("control: broken", "broken", whole(CONTROL, b"\x01\x06"), code=6),
+    frame("control: moved", "invalid", whole(CONTROL, b"\x02", b"\xaa" * 3), note="without a request to go on elsewhere"),
     frame("control of an unknown type", "skip", whole(CONTROL, b"\x63abc")),
     frame("unknown kind", "invalid", header(2, 5, 0) + b"hello"),
     frame("reserved bit", "invalid", header(DATA, 5, 0, reserved=2) + b"hello"),
@@ -204,13 +209,14 @@ KEY_TEXT = base64url(KEY)
 PIN_TEXT = base64url(PIN)
 
 
-def link(name, text, addresses, sni, pin="", browser="auto", title=""):
+def link(name, text, addresses, sni, pin="", browser="auto", title="", h3=()):
     return {
         "name": name,
         "text": text,
         "valid": True,
         "key": KEY_TEXT,
         "addresses": addresses,
+        "h3": list(h3),
         "sni": sni,
         "pin": pin,
         "browser": browser,
@@ -225,12 +231,13 @@ def bad_link(name, text):
 LINKS = [
     link(
         "full",
-        f"placebo://{KEY_TEXT}@192.0.2.1:8443?sni=example.com&pin={PIN_TEXT}&at=192.0.2.2:443&fp=firefox#Home%20server",
+        f"placebo://{KEY_TEXT}@192.0.2.1:8443?sni=example.com&pin={PIN_TEXT}&h3=192.0.2.1:8443&at=192.0.2.2:443&fp=firefox#Home%20server",
         ["192.0.2.1:8443", "192.0.2.2:443"],
         "example.com",
         PIN_TEXT,
         "firefox",
         "Home server",
+        h3=["192.0.2.1:8443"],
     ),
     link("minimal", f"placebo://{KEY_TEXT}@example.com", ["example.com:443"], "example.com"),
     link(

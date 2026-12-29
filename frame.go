@@ -252,6 +252,8 @@ type frameReader struct {
 	from source
 	move chan source // where a stream that has moved goes on
 
+	mayMove func() bool // nil means never
+
 	q    []piece
 	i    int // the piece that is being read
 	off  int // in it
@@ -374,7 +376,7 @@ func (f *frameReader) obey() error {
 		}
 		return because(ReasonBroken, &Error{Reason: reasonOf(f.known[1])})
 	case controlMoved:
-		if f.move == nil {
+		if f.mayMove == nil || !f.mayMove() {
 			return because(ReasonBroken, errFrame)
 		}
 		f.drop() // nothing but padding follows

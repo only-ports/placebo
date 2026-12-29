@@ -1,0 +1,136 @@
+package placebo
+
+import (
+	"sync"
+	"time"
+)
+
+// governor keeps a big transfer from filling the queues on its way. The kernel lets twice
+// as much be on the way as the line holds, so half of it waits in a queue, and with it
+// everything else that goes there: a call, a page, a game. The governor measures the line
+// and stops writing earlier. That costs no speed as long as the line is full.
+type governor struct {
+	line interface { // the connection as the kernel sees it
+		waiting() int64             // bytes sent or to be sent and not acknowledged
+		measure() (lineState, bool) // false if the kernel does not tell
+	}
+
+	mu     sync.Mutex
+	limit  int64
+	last   lineState
+	lastAt time.Time
+	rates  []float64 // bytes per second, of the last rounds that filled the line
+	best   float64
+	grows  int // rounds without growth, the line is full after some
+	full   bool
+}
+
+type lineState struct {
+	acked  uint64 // bytes, since the start
+	minRTT time.Duration
+}
+
+const (
+	governorRounds = 10
+	governorStart  = 3.0                  // times what the line holds, while its speed is not known yet
+	governorSteady = 1.2                  // later
+	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
+	governorFirst  = 256 << 10            // at least, until the speed is known
+)
+
+// pass waits until more may be written.
+func (g *governor) pass() {
+	for {
+		g.mu.Lock()
+		waiting := g.line.waiting()
+		g.look(waiting)
+		limit, best := g.limit, g.best
+		if !g.full {
+			limit = max(limit, governorFirst)
+		}
+		g.mu.Unlock()
+		limit = max(limit, sentData)
+		if waiting < limit || waiting == 0 {
+			return
+		}
+		pause := 2 * time.Millisecond
+		if best > 0 {
+			pause = time.Duration(float64(waiting-limit) / best * float64(time.Second))
+		}
+		time.Sleep(min(max(pause, 300*time.Microsecond), 20*time.Millisecond))
+	}
+}
+
+// look updates the limit once in a round trip; g.mu is held.
+func (g *governor) look(waiting int64) {
+	now := time.Now()
+	round := max(g.last.minRTT, 10*time.Millisecond)
+	passed := now.Sub(g.lastAt)
+	if passed < round {
+		return
+	}
+	s, ok := g.line.measure()
+	if !ok || s.minRTT == 0 {
+		return
+	}
+	old := g.last
+	g.last, g.lastAt = s, now
+	if old.minRTT == 0 || passed > 4*round { // too long ago to tell a speed
+		return
+	}
+	rate := float64(s.acked-old.acked) / passed.Seconds()
+	busy := g.limit > 0 && waiting > g.limit*3/4 // or the application had nothing to say
+	if !busy && rate <= g.best {
+		return
+	}
+	g.rates = append(g.rates, rate)
+	if len(g.rates) > governorRounds {
+		g.rates = g.rates[1:]
+	}
+	before := g.best
+	g.best = 0
+	for _, r := range g.rates {
+		g.best = max(g.best, r)
+	}
+	if !g.full && busy {
+		if g.best > before*1.2 {
+			g.grows = 0
+		} else if g.grows++; g.grows >= 3 {
+			g.full = true
+		}
+	}
+	holds := g.best * s.minRTT.Seconds()
+	if g.full {
+		g.limit = int64(governorSteady*holds) + int64(g.piece())
+	} else {
+		g.limit = max(g.limit, int64(governorStart*holds), governorFirst)
+	}
+}
+
+// piece is how much should be written at once: a lot saves work, but on a slow line it
+// stands in the way of others for long. g.mu is held.
+func (g *governor) piece() int {
+	return min(max(int(g.best*governorPiece.Seconds()), sentData), atOnce*sentData)
+}
+
+func (g *governor) atOnce() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.full {
+		return atOnce * sentData
+	}
+	return g.piece()
+}
+
+// speedLives is for how long it is worth to remember a speed.
+const speedLives = 10 * time.Second
+
+// speed returns what the line has carried lately, in bytes per second.
+func (g *governor) speed() float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.full || time.Since(g.lastAt) > speedLives {
+		return 0
+	}
+	return g.best
+}

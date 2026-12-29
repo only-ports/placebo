@@ -211,6 +211,8 @@ type Conn struct {
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
 
+	lineSpeed atomic.Pointer[func() float64] // to be given to the congestion control
+
 	peerParams *wire.TransportParameters
 
 	timer *time.Timer
@@ -2446,6 +2448,9 @@ func (c *Conn) applyTransportParameters() {
 }
 
 func (c *Conn) triggerSending(now monotime.Time) error {
+	if known := c.lineSpeed.Swap(nil); known != nil {
+		c.sentPacketHandler.SetLineSpeed(*known)
+	}
 	c.pacingDeadline = 0
 
 	sendMode := c.sentPacketHandler.SendMode(now)
@@ -2952,6 +2957,13 @@ func (c *Conn) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowCon
 }
 
 // scheduleSending signals that we have data for sending
+// SetLineSpeed gives the congestion control a source of knowledge about the speed of the
+// line in bytes per second, 0 when it is not known. The function has to be fast.
+func (c *Conn) SetLineSpeed(known func() float64) {
+	c.lineSpeed.Store(&known)
+	c.scheduleSending()
+}
+
 // Ping makes the peer send something back.
 func (c *Conn) Ping() {
 	c.framer.QueueControlFrame(&wire.PingFrame{})

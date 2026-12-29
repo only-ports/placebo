@@ -73,6 +73,7 @@ type h2Conn struct {
 	client  bool
 	windows h2Windows
 	accept  func(*h2Stream, []hpack.HeaderField) // of a server
+	pace    *governor                            // may be nil
 
 	gate gate // for writing and for the encoder
 	enc  *hpack.Encoder
@@ -100,6 +101,9 @@ func newH2Conn(c net.Conn, batch *batchConn, client bool, w h2Windows) *h2Conn {
 	h.enc = hpack.NewEncoder(&h.encb)
 	h.dec = hpack.NewDecoder(4096, nil)
 	h.dec.SetMaxStringLength(h2MaxHeaders)
+	if batch != nil {
+		h.pace = newGovernor(batch.Conn)
+	}
 	return h
 }
 
@@ -319,6 +323,10 @@ func (s *h2Stream) later() { s.bulk = true }
 // for it. The caller sends them with frame and then calls end.
 func (s *h2Stream) begin(least, want int) (int, error) {
 	h := s.h
+	if s.bulk && h.pace != nil {
+		h.pace.pass()
+		want = max(least, min(want, h.pace.atOnce()+frameHeader))
+	}
 	h.mu.Lock()
 	for {
 		if s.err != nil || s.closed {
@@ -862,6 +870,14 @@ func (h *h2Conn) deliver(s *h2Stream, c *chunk, b []byte, idle int, ends bool) {
 	s.ready.Broadcast()
 	h.mu.Unlock()
 	h.read(nil, lost)
+}
+
+// speed returns what the line has carried lately, in bytes per second, 0 if not known.
+func (h *h2Conn) speed() float64 {
+	if h.pace == nil {
+		return 0
+	}
+	return h.pace.speed()
 }
 
 // goAway asks the other side for no more streams.

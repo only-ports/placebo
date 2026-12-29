@@ -25,6 +25,10 @@ type serverConfig struct {
 	Listen    []string `json:"listen"`
 	Addresses []string `json:"addresses"` // for links: how clients reach the server, best first
 
+	// HTTP3 opens the same ports for UDP too. Calls and pages are faster there where
+	// packets are lost. Clients manage without it if a network does not let it through.
+	HTTP3 bool `json:"http3,omitempty"`
+
 	// Domain leads to this server and gets a certificate from Let's Encrypt, for which
 	// port 443 has to be open. Without it the certificate is self-signed.
 	Domain string `json:"domain,omitempty"`
@@ -124,6 +128,9 @@ func (c serverConfig) link(a access) (placebo.Link, error) {
 	l := placebo.Link{Title: a.Name, Addresses: c.Addresses, Name: c.Domain, Key: a.Key}
 	if len(l.Addresses) == 0 {
 		return l, errors.New("the config has no addresses for links")
+	}
+	if c.HTTP3 {
+		l.QUIC = c.Addresses
 	}
 	if c.Domain == "" {
 		signer, err := c.signer()

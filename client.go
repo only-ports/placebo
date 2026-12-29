@@ -305,16 +305,25 @@ func (s *stream) goOn() {
 	ctx, cancel := context.WithTimeout(context.Background(), s.client.pool.t.Silence+s.client.pool.t.Ping)
 	defer cancel()
 	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id}.seal(s.client.cfg.Key, c.binding)
+	if !s.promise() {
+		return
+	}
 	p, err := c.way.open(cookie)
 	if err != nil {
-		return // the server has not heard of it
+		s.refuse() // the server has not heard of it
+		return
 	}
 	p.later()
 	if fields, err := p.wait(ctx); err != nil {
 		s.lost() // whether the server has moved is not known
 		p.cancel()
-	} else if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil || !s.flow.goOn(p) {
+	} else if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil {
+		s.refuse()
 		p.cancel()
+	} else if !s.flow.goOn(p) {
+		p.cancel()
+	} else {
+		together(s.pipes[0], p)
 	}
 }
 
