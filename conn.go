@@ -99,8 +99,20 @@ func (c *conn) finish(wait time.Duration) {
 			return
 		}
 	}
-	if c.readErr == nil {
+	if c.readErr != nil {
+		return
+	}
+	if !c.udp {
 		_, _ = io.CopyN(io.Discard, &c.s.in, closeDiscard)
+		return
+	}
+	buf := make([]byte, maxFrameData)
+	for left := closeDiscard; left > 0; {
+		n, err := c.way.readDatagram(buf)
+		if err != nil {
+			return
+		}
+		left -= n + 1
 	}
 }
 

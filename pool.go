@@ -573,6 +573,18 @@ func (p *pool) look(c *carrier) {
 		if !listed {
 			return
 		}
+		if !idle && c.quic() && time.Since(time.Unix(0, c.watch.heard.Load())) > p.t.KeepQUIC {
+			p.mu.Lock()
+			open := len(c.streams) > 0
+			p.mu.Unlock()
+			if open { // the quiet ones need it, and without any a browser lets go too
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), p.t.Ping)
+					defer cancel()
+					_ = c.way.ping(ctx)
+				}()
+			}
+		}
 		if c.way.over() {
 			p.drop(c)
 			p.event(c.farewell(Disconnected, nil))

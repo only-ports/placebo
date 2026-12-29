@@ -302,3 +302,25 @@ func TestRepeatedDatagrams(t *testing.T) {
 		s.fresh(b)
 	}
 }
+
+// A stream that is quiet for long keeps its connection.
+func TestQUICKeepsQuietStreams(t *testing.T) {
+	w, r := quicWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.KeepQUIC = 100 * time.Millisecond })
+	s, err := w.dial(t.Context(), silentServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := r.seen.Load()
+	time.Sleep(500 * time.Millisecond)
+	if n := r.seen.Load() - before; n < 3 {
+		t.Errorf("%d packets, no sign of life", n)
+	}
+	s.Close()
+	time.Sleep(200 * time.Millisecond)
+	before = r.seen.Load()
+	time.Sleep(400 * time.Millisecond)
+	if n := r.seen.Load() - before; n > 1 {
+		t.Errorf("%d packets without a stream", n)
+	}
+}

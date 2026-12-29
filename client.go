@@ -49,6 +49,7 @@ type ClientTuning struct {
 	Silence   time.Duration // no answer to what we sent: ask with a ping
 	Ping      time.Duration // no answer to the ping: the connection is frozen
 	Penalty   time.Duration // how long a frozen address is avoided
+	KeepQUIC  time.Duration // silence before a sign of life in HTTP/3 while streams are open
 	Idle      time.Duration // close a connection nobody uses
 	Spacing   time.Duration // between extra connections
 	Tick      time.Duration // between looks at a connection
@@ -62,8 +63,9 @@ type ClientTuning struct {
 func DefaultClientTuning() ClientTuning {
 	return ClientTuning{
 		Connect: 5 * time.Second, Hurry: 1500 * time.Millisecond, HurryQUIC: 300 * time.Millisecond, Silence: 3 * time.Second, Ping: 3 * time.Second,
-		Penalty: 5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
-		Idle:    90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
+		Penalty:  5*time.Minute + 10*time.Second, // a freeze was measured to last 5 minutes
+		KeepQUIC: 15 * time.Second,
+		Idle:     90 * time.Second, Spacing: 10 * time.Second, Tick: 500 * time.Millisecond,
 		Pause: 2 * time.Second, Heavy: 256 << 10, Doubt: time.Second,
 		Again: 200 * time.Millisecond,
 	}
