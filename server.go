@@ -118,7 +118,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 }
 
 // serverWindows are for what clients send up.
-var serverWindows = h2Windows{stream: 4 << 20, conn: 16 << 20, report: 1 << 20, reportConn: 4 << 20}
+var serverWindows = h2Windows{stream: 6 << 20, conn: 24 << 20, report: 1 << 20, reportConn: 4 << 20}
 
 func emptySite(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {

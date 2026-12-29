@@ -22,6 +22,8 @@ const (
 	timeThreshold = 9.0 / 8
 	// Maximum reordering in packets before packet threshold loss detection considers a packet lost.
 	packetThreshold = 3
+	// The most that it grows to on a line where packets overtake each other
+	maxReordering = 500
 	// Before validating the client's address, the server won't send more than 3x bytes than it received.
 	amplificationFactor = 3
 	// We use Retry packets to derive an RTT estimate. Make sure we don't set the RTT to a super low value yet.
@@ -109,6 +111,8 @@ type sentPacketHandler struct {
 
 	perspective protocol.Perspective
 
+	reordering protocol.PacketNumber // later packets that have proved to be no sign of a loss
+
 	tailAt   monotime.Time // when to repeat the last packet, zero for never
 	tailOf   protocol.PacketNumber
 	tailDone protocol.PacketNumber
@@ -143,7 +147,7 @@ func NewSentPacketHandler(
 		initialPackets:                 newPacketNumberSpace(initialPN, false),
 		handshakePackets:               newPacketNumberSpace(0, false),
 		appDataPackets:                 newPacketNumberSpace(0, true),
-		lostPackets:                    *newLostPacketTracker(64),
+		lostPackets:                    *newLostPacketTracker(1024),
 		rttStats:                       rttStats,
 		connStats:                      connStats,
 		congestion:                     congestion,
@@ -524,7 +528,15 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 		}
 	}
 	for _, pn := range spuriousLosses {
-		h.lostPackets.Delete(pn)
+		length := h.lostPackets.Delete(pn)
+		if c, ok := h.congestion.(interface{ OnSpuriousLoss(protocol.ByteCount) }); ok {
+			c.OnSpuriousLoss(length)
+		}
+	}
+	// Some networks let packets overtake each other. Three later ones say nothing there,
+	// so wait for as many as it took this time. A real loss is still noticed by time.
+	if len(spuriousLosses) > 0 {
+		h.reordering = min(max(h.reordering, maxPacketReordering+1), maxReordering)
 	}
 }
 
@@ -829,7 +841,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 					})
 				}
 			}
-		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= packetThreshold {
+		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= max(packetThreshold, h.reordering) {
 			packetLost = true
 			if !p.isPathProbePacket && p.IsAckEliciting() {
 				if h.logger.Debug() {
@@ -855,7 +867,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 		}
 		if packetLost {
 			if encLevel == protocol.Encryption0RTT || encLevel == protocol.Encryption1RTT {
-				h.lostPackets.Add(pn, p.SendTime)
+				h.lostPackets.Add(pn, p.SendTime, p.Length)
 			}
 			pnSpace.history.DeclareLost(pn)
 			if !p.isPathProbePacket && p.IsAckEliciting() {

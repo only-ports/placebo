@@ -11,6 +11,7 @@ import (
 type lostPacket struct {
 	PacketNumber protocol.PacketNumber
 	SendTime     monotime.Time
+	Length       protocol.ByteCount
 }
 
 type lostPacketTracker struct {
@@ -27,23 +28,28 @@ func newLostPacketTracker(maxLength int) *lostPacketTracker {
 	}
 }
 
-func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time) {
+func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time, length protocol.ByteCount) {
 	if len(t.lostPackets) == t.maxLength {
 		t.lostPackets = t.lostPackets[1:]
 	}
 	t.lostPackets = append(t.lostPackets, lostPacket{
 		PacketNumber: p,
 		SendTime:     sendTime,
+		Length:       length,
 	})
 }
 
 // Delete deletes a packet from the lost packet tracker.
 // This function is not optimized for performance if many packets are lost,
 // but it is only used when a spurious loss is detected, which is rare.
-func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) {
+func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) (length protocol.ByteCount) {
 	t.lostPackets = slices.DeleteFunc(t.lostPackets, func(p lostPacket) bool {
+		if p.PacketNumber == pn {
+			length = p.Length
+		}
 		return p.PacketNumber == pn
 	})
+	return length
 }
 
 func (t *lostPacketTracker) All() iter.Seq2[protocol.PacketNumber, monotime.Time] {

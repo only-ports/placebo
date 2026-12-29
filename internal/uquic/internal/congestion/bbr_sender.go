@@ -45,6 +45,15 @@ type bbrSender struct {
 	fullBW      float64
 	fullBWCount int
 	filled      bool
+	ceiling     float64 // bytes per second, 0 if there is none
+	ceilingAt   int64   // the round when it was set or raised
+	ceilingStep float64
+	judged      struct { // since the ceiling was looked at last
+		lost, got protocol.ByteCount
+		passed    time.Duration
+	}
+	roundAt monotime.Time
+	careful bool // no fast start any more, one has overfilled the line
 
 	cycle   int
 	cycleAt monotime.Time
@@ -85,6 +94,12 @@ const (
 	bbrShort         = 4    // rounds
 	bbrJudgeLine     = 1000 // packets
 	bbrStartupLoss   = 0.1  // of a round: the queue has overflown, this is no random loss
+
+	bbrTooMuch       = 0.08 // lost in a round: more than a bad line loses by itself
+	bbrJudgeCeiling  = 250  // packets at least
+	bbrCeilingCut    = 0.85 // at most at once
+	bbrCeilingRounds = 3
+	bbrCeilingStep   = 0.02
 )
 
 var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
@@ -97,12 +112,16 @@ func NewBBRSender(rtt *utils.RTTStats, mss protocol.ByteCount) SendAlgorithmWith
 
 // bandwidth is what the line can do, not only what this connection has got of it.
 func (b *bbrSender) bandwidth() float64 {
+	own := b.bw.get()
+	if b.ceiling > 0 {
+		own = min(own, b.ceiling)
+	}
 	// Something short may use the whole line. Who has more to send has to share it with
 	// the other connection, and finds out how much there is for both.
 	if b.known != nil && b.busy < bbrShort {
-		return max(b.bw.get(), b.known())
+		return max(own, b.known())
 	}
-	return b.bw.get()
+	return own
 }
 
 // Bandwidth is what this connection has got of the line lately, in bytes per second.
@@ -131,6 +150,9 @@ func (b *bbrSender) pacingRate() float64 {
 		bw = float64(b.cwnd) / rtt.Seconds()
 	}
 	gain := b.pacingGain
+	if b.ceiling > 0 && b.state == bbrProbeBW && gain > 1 {
+		gain = 1 // the ceiling rises by itself
+	}
 	if b.state == bbrProbeBW && gain == 1 {
 		gain = 0.99 // a queue that has formed goes away with time
 	}
@@ -207,7 +229,7 @@ func (b *bbrSender) OnPacketAcked(pn protocol.PacketNumber, size, _ protocol.Byt
 		return
 	}
 	if p.delivered >= b.roundEnd {
-		b.endRound(p.limited)
+		b.endRound(p.limited, now)
 	}
 	b.updateRTT(now)
 	b.sample(p, now)
@@ -218,7 +240,10 @@ func (b *bbrSender) OnPacketAcked(pn protocol.PacketNumber, size, _ protocol.Byt
 
 // endRound is called once in a round trip. With limited the application had too little to
 // send in it, which says nothing about the line.
-func (b *bbrSender) endRound(limited bool) {
+func (b *bbrSender) endRound(limited bool, now monotime.Time) {
+	passed := now.Sub(b.roundAt)
+	b.roundAt = now
+	got := b.ackInRound
 	all := b.lostInRound + b.ackInRound
 	lost := float64(b.lostInRound) / float64(max(1, all))
 	if all < bbrJudgeLoss*b.mss { // one of a few is no sign of anything
@@ -236,7 +261,24 @@ func (b *bbrSender) endRound(limited bool) {
 	} else {
 		b.busy++
 	}
-	if b.state == bbrProbeBW && !limited {
+	if lost > bbrStartupLoss {
+		// Something drops what is too much. More of it would only be dropped too.
+		b.filled, b.careful = true, true
+	}
+	if limited { // and says nothing about the line, but a lot was lost if it was much
+		b.judged.lost, b.judged.got, b.judged.passed = 0, 0, 0
+	}
+	b.judged.lost += all - got
+	b.judged.got += got
+	b.judged.passed += passed
+	if j := b.judged; j.lost+j.got >= bbrJudgeCeiling*b.mss { // on a slow line that takes several rounds
+		b.adjustCeiling(float64(j.lost)/float64(j.lost+j.got), float64(j.got)/max(j.passed.Seconds(), 1e-3))
+		b.judged.lost, b.judged.got, b.judged.passed = 0, 0, 0
+	}
+	if lost > bbrStartupLoss {
+		return
+	}
+	if b.state == bbrProbeBW && !limited && !b.careful {
 		// The line was taken for full by mistake or has got faster: it does not give more
 		// and more when asked for a little more. Look for the end of it quickly.
 		if bw := b.bw.get(); b.fullBW > 0 && bw >= b.fullBW*1.25 {
@@ -248,14 +290,28 @@ func (b *bbrSender) endRound(limited bool) {
 	if b.filled || b.state != bbrStartup || limited {
 		return
 	}
-	if lost > bbrStartupLoss && b.round > 4 {
-		b.filled = true
-		return
-	}
 	if bw := b.bw.get(); bw >= b.fullBW*1.25 {
 		b.fullBW, b.fullBWCount = bw, 0
 	} else if b.fullBWCount++; b.fullBWCount >= 3 {
 		b.filled = true
+	}
+}
+
+// adjustCeiling keeps the speed below what makes the line drop packets. Some networks let
+// short bursts through at any speed and drop all that is above a limit for longer: without
+// a queue there is nothing else to notice it by.
+func (b *bbrSender) adjustCeiling(lost, got float64) {
+	switch {
+	case lost > max(bbrTooMuch, 3*b.LineLoss()):
+		b.ceiling, b.ceilingAt = max(got, bbrCeilingCut*b.bandwidth()), b.round
+		b.ceilingStep = bbrCeilingStep
+	case b.ceiling > 0 && b.round-b.ceilingAt >= bbrCeilingRounds:
+		b.ceilingAt = b.round
+		b.ceiling *= 1 + b.ceilingStep
+		b.ceilingStep *= 1.5 // nothing was lost, so the limit may be far away
+		if b.ceiling > 2*b.bw.get() {
+			b.ceiling = 0 // it is not needed any more
+		}
 	}
 }
 
@@ -367,6 +423,17 @@ func (b *bbrSender) OnCongestionEvent(pn protocol.PacketNumber, lost, _ protocol
 	b.inFlight = max(0, b.inFlight-lost)
 	b.lostInRound += lost
 	b.sent.take(pn)
+}
+
+// OnSpuriousLoss takes back a loss: the packet has only come late.
+func (b *bbrSender) OnSpuriousLoss(size protocol.ByteCount) {
+	b.delivered += size
+	b.ackInRound += size
+	if b.lostInRound >= size {
+		b.lostInRound -= size
+	} else {
+		b.lineLost = max(0, b.lineLost-size)
+	}
 }
 
 func (b *bbrSender) OnRetransmissionTimeout(bool) {}

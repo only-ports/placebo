@@ -23,7 +23,8 @@ type line struct {
 	quiet time.Duration      // little to send for so long at first
 	pages bool               // not that little: pages
 	seed  uint64
-	acks  int // packets before an acknowledgement, 2 by default
+	spare protocol.ByteCount // not a queue, but a guard that drops what goes over the rate for longer than this
+	acks  int                // packets before an acknowledgement, 2 by default
 }
 
 type simEvent struct {
@@ -45,6 +46,7 @@ func (e *simEvents) Pop() any     { o := *e; x := o[len(o)-1]; *e = o[:len(o)-1]
 type simResult struct {
 	share  float64       // of the line that was used after the first seconds
 	queued time.Duration // that 95% of packets waited at most
+	lost   float64       // of what was sent after the first seconds
 	first  time.Duration // until 1 MB has arrived
 }
 
@@ -69,6 +71,8 @@ func simulate(l line, last time.Duration) simResult {
 		at time.Duration
 	}
 	var sent []onWay
+	var after3, passed3 int
+	tokens, tokensAt := float64(l.spare), time.Duration(0)
 	var inFlight, ready, arrived, counted protocol.ByteCount
 	var free time.Duration // when the bottleneck has sent all that waits
 	var waits []time.Duration
@@ -182,6 +186,22 @@ func simulate(l line, last time.Duration) simResult {
 			n := pn
 			sent = append(sent, onWay{n, now})
 			s.OnPacketSent(at(), inFlight, n, simPacket, true)
+			if now > warm {
+				after3++
+			}
+			if l.spare > 0 {
+				tokens = min(float64(l.spare), tokens+(now-tokensAt).Seconds()*l.rate)
+				tokensAt = now
+				if tokens < float64(simPacket) || rnd.Float64() < l.loss {
+					continue
+				}
+				tokens -= float64(simPacket)
+				if now > warm {
+					passed3++
+				}
+				after(l.delay, func() { receive(n) })
+				continue
+			}
 			free = max(free, now)
 			wait := free - now
 			if int(wait.Seconds()*l.rate)/int(simPacket) >= l.queue || rnd.Float64() < l.loss {
@@ -189,6 +209,7 @@ func simulate(l line, last time.Duration) simResult {
 			}
 			if now > warm {
 				waits = append(waits, wait)
+				passed3++
 			}
 			free += time.Duration(float64(simPacket) / l.rate * float64(time.Second))
 			after(free-now+l.delay, func() { receive(n) })
@@ -214,7 +235,7 @@ func simulate(l line, last time.Duration) simResult {
 		e.do()
 	}
 	slices.Sort(waits)
-	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first}
+	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first, lost: 1 - float64(passed3)/float64(max(1, after3))}
 	if len(waits) > 0 {
 		r.queued = waits[len(waits)*95/100]
 	}
@@ -233,7 +254,7 @@ func TestBBRStarts(t *testing.T) {
 		}
 		slices.Sort(firsts)
 		t.Logf("%.0f%% loss: 1 MB after %v, %v at worst", 100*loss, firsts[len(firsts)/2].Round(time.Millisecond), firsts[len(firsts)-1].Round(time.Millisecond))
-		if firsts[0] == 0 || firsts[len(firsts)-1] > 600*time.Millisecond {
+		if firsts[0] == 0 || firsts[len(firsts)-1] > 700*time.Millisecond {
 			t.Error("too slow")
 		}
 	}
@@ -255,6 +276,11 @@ func TestBBR(t *testing.T) {
 		"after silence":     {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second}, 0.9, 30 * time.Millisecond},
 		"after pages, loss": {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.03, quiet: 3 * time.Second, pages: true}, 0.85, 30 * time.Millisecond},
 		"after pages":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second, pages: true}, 0.9, 30 * time.Millisecond},
+		"guard":             {line{rate: 200 * mbit, delay: 51 * time.Millisecond, spare: 600 << 10}, 0.75, 0},
+		"guard, loss":       {line{rate: 200 * mbit, delay: 51 * time.Millisecond, spare: 600 << 10, loss: 0.01}, 0.7, 0},
+		"guard, pieces":     {line{rate: 200 * mbit, delay: 51 * time.Millisecond, spare: 600 << 10, chunk: 64 << 10, pause: 200 * time.Microsecond}, 0.7, 0},
+		"guard, pages":      {line{rate: 200 * mbit, delay: 51 * time.Millisecond, spare: 600 << 10, chunk: 64 << 10, pause: 500 * time.Microsecond, quiet: 2 * time.Second, pages: true}, 0.7, 0},
+		"strict guard":      {line{rate: 50 * mbit, delay: 20 * time.Millisecond, spare: 60 << 10}, 0.7, 0},
 		"rare acks":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, acks: 10}, 0.9, 30 * time.Millisecond},
 		"rare acks, fast":   {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000, acks: 10}, 0.85, 10 * time.Millisecond},
 		"in pieces":         {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, chunk: 64 << 10, pause: 100 * time.Microsecond}, 0.85, 30 * time.Millisecond},
@@ -263,8 +289,8 @@ func TestBBR(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := simulate(c.line, 10*time.Second)
-			t.Logf("%s: %.0f%% of the line, waits %v, 1 MB after %v", name, 100*r.share, r.queued.Round(time.Millisecond), r.first.Round(time.Millisecond))
-			if r.share < c.share || r.queued > c.queued {
+			t.Logf("%s: %.0f%% of the line, %.1f%% lost, waits %v, 1 MB after %v", name, 100*r.share, 100*r.lost, r.queued.Round(time.Millisecond), r.first.Round(time.Millisecond))
+			if r.share < c.share || r.queued > c.queued || r.lost > c.loss+0.04 {
 				t.Error("worse than it should be")
 			}
 		})

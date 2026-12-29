@@ -32,8 +32,8 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 	tuning := s.cfg.Tuning
 	h := &http3.Server{Handler: http.HandlerFunc(s.serveH3), TLSConfig: quicTLS(s.tls), EnableDatagrams: true, IdleTimeout: tuning.Idle,
 		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, MaxIncomingStreams: int64(tuning.Streams), EnableDatagrams: true,
-			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 4, MaxStreamReceiveWindow: uint64(serverWindows.stream),
-			InitialConnectionReceiveWindow: uint64(serverWindows.conn) / 4, MaxConnectionReceiveWindow: uint64(serverWindows.conn)},
+			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 2, MaxStreamReceiveWindow: uint64(serverWindows.stream),
+			InitialConnectionReceiveWindow: uint64(serverWindows.conn) / 2, MaxConnectionReceiveWindow: uint64(serverWindows.conn)},
 		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
 			v := s.welcome(q.RemoteAddr().String(), func() error { return q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
 			state := q.ConnectionState().TLS
