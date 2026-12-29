@@ -49,6 +49,7 @@ type way interface {
 	open(cookie string) (asked, error)
 	canOpen() bool
 	over() bool // it has ended or is about to
+	why() error // after that
 	ping(context.Context) error
 	Close() error
 }
@@ -620,7 +621,7 @@ func (p *pool) look(c *carrier) {
 		}
 		if c.way.over() {
 			p.drop(c)
-			p.event(c.farewell(Disconnected, nil))
+			p.event(c.farewell(Disconnected, c.way.why()))
 			return
 		}
 		if idle {

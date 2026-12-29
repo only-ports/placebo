@@ -243,6 +243,12 @@ func (h *h2Conn) over() bool {
 	return h.err != nil || h.going && len(h.streams) == 0
 }
 
+func (h *h2Conn) why() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.err
+}
+
 var errClosing = errors.New("the server is closing the connection")
 
 // open sends a request with a body that is written later.

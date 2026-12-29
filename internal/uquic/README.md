@@ -14,6 +14,9 @@ What is different here:
 - A client acknowledges as rarely as Chrome does: every second packet at first, every tenth after a hundred
   (`received_packet_tracker.go`).
 - `Conn.Ping` asks the other side for a sign of life.
+- Fixed: a connection ended when a probe was due and all that could be repeated in it belonged to cancelled streams
+  (`u_packet_packer.go`).
+- The number of later packets that make a packet lost grows when it was wrong (`sent_packet_handler.go`).
 - Nothing is written to the terminal, and sessions are not resumed.
 - `clienthellod` is replaced by `u_parse_frames.go`, which is all that was needed of it.
 - Tests, mocks, examples and tools of the original are left out.

@@ -393,6 +393,8 @@ type h3Way struct {
 func (w *h3Way) canOpen() bool { return w.quic.Context().Err() == nil }
 func (w *h3Way) over() bool    { return w.quic.Context().Err() != nil }
 
+func (w *h3Way) why() error { return context.Cause(w.quic.Context()) }
+
 func (w *h3Way) Close() error {
 	defer w.free()
 	w.remember(w.quic.ConnectionStats().SmoothedRTT)

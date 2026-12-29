@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 type udpRelay struct {
 	c      net.PacketConn
 	frozen atomic.Bool
+	bad    atomic.Bool  // loses, repeats and delays packets
 	seen   atomic.Int32 // packets from clients
 }
 
@@ -54,15 +56,55 @@ func newUDPRelay(t *testing.T, upstream string) *udpRelay {
 							return
 						}
 						if !r.frozen.Load() {
-							_, _ = c.WriteTo(b[:n], from)
+							r.pass(b[:n], func(p []byte) { _, _ = c.WriteTo(p, from) })
 						}
 					}
 				}()
 			}
-			_, _ = up.Write(b[:n])
+			r.pass(b[:n], func(p []byte) { _, _ = up.Write(p) })
 		}
 	}()
 	return r
+}
+
+func (r *udpRelay) pass(p []byte, send func([]byte)) {
+	if !r.bad.Load() {
+		send(p)
+		return
+	}
+	switch n := rand.IntN(100); {
+	case n < 4:
+	case n < 6:
+		send(p)
+		send(p)
+	case n < 9:
+		late := bytes.Clone(p)
+		time.AfterFunc(time.Duration(rand.IntN(15))*time.Millisecond, func() { send(late) })
+	default:
+		send(p)
+	}
+}
+
+// Whatever the line does to packets, nothing breaks and nothing is lost.
+func TestQUICOverBadLine(t *testing.T) {
+	withBBR(t, false) // everything stays in HTTP/3
+	w, r := quicWorld(t, nil)
+	r.bad.Store(true)
+	echo := echoServer(t)
+	for range 4 {
+		var all sync.WaitGroup
+		for i := range 4 {
+			all.Go(func() {
+				if err := w.roundTrip(t, echo, 700<<10+i); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		all.Wait()
+	}
+	if w.happened(Disconnected) || w.happened(Frozen) {
+		t.Error("the connection broke")
+	}
 }
 
 // quicWorld is a world whose server speaks HTTP/3 too.
