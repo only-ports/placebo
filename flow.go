@@ -49,6 +49,13 @@ func (f *flow) refuse() {
 	f.promised = false
 }
 
+// first is the pipe that the flow began in.
+func (f *flow) first() pipe {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pipes[0]
+}
+
 func (f *flow) mayMove() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

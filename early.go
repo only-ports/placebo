@@ -2,6 +2,7 @@ package placebo
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 )
 
@@ -78,3 +79,22 @@ func (g *greeting) sendEarly(w *frameWriter, answered <-chan struct{}) bool {
 }
 
 func (g *greeting) wasSent() { g.first = g.first[g.hello:] }
+
+// sendRest sends what did not go early, until the application has nothing more to say.
+func (g *greeting) sendRest(w *frameWriter) error {
+	<-g.ready
+	if len(g.first) > 0 {
+		if _, err := w.Write(g.first); err != nil {
+			return err
+		}
+		g.first = nil
+	}
+	if g.err == io.EOF {
+		return nil
+	}
+	if g.err != nil {
+		return g.err
+	}
+	_, err := w.ReadFrom(g.Conn)
+	return err
+}

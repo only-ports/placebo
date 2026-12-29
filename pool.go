@@ -100,6 +100,7 @@ type carrier struct {
 
 	// Guarded by pool.mu.
 	streams map[*meter]bool // open now
+	big     int             // of them are big transfers that have moved here
 	freeAt  time.Time       // when the last stream ended
 	seen    time.Time       // the last look, by the wall clock
 	doubt   chan struct{}   // not nil: gets no streams until it answers a ping; closed when it is clear
@@ -128,6 +129,7 @@ type pool struct {
 
 	doneIn, doneOut atomic.Int64 // traffic of closed connections
 	lastOpen        atomic.Int64 // nanoseconds the last connection took to open
+	quicRTT         atomic.Int64 // nanoseconds, of the last connection by HTTP/3
 }
 
 // round is one try to open the first connection, for everybody who needs it: a
@@ -209,6 +211,7 @@ func (p *pool) reset() {
 	clear(p.avoid)
 	p.extras, p.rounds = failures{}, failures{}
 	p.browsers = p.cfg.browsers()
+	p.quicRTT.Store(0)
 }
 
 // close is a reset after which nothing opens any more.
@@ -379,7 +382,7 @@ func (p *pool) addresses(bulk bool) []string {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var out []string
-	if !bulk { // big transfers go by TCP
+	if !bulk && p.browsers[0].Family == BrowserChrome { // big transfers go by TCP, and only Chrome is known in QUIC
 		for _, a := range p.cfg.QUIC {
 			out = append(out, quicPrefix+a)
 		}
@@ -713,30 +716,48 @@ func (p *pool) warm(ctx context.Context) error {
 	return err
 }
 
+// spreadFrom is how many streams at once make it worth to spread them.
+const spreadFrom = 4
+
 // pick returns the connection for a stream. When it is better to wait, it returns a
 // channel that tells when to ask again and for how long it is worth waiting. A stream that
 // has waited longer takes what there is, or needs a new connection if there is nothing.
+//
+// A lost packet stops everything in a TCP connection. So without HTTP/3 streams use both
+// connections in turn, as long as there is no big transfer in the second one.
 func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var best, doubted *carrier
+	var first, second, doubted *carrier
 	for _, c := range p.carriers {
 		if p.slept(c); c.doubt != nil {
 			doubted = c
 			continue
 		}
-		if c.way.canOpen() && (best == nil || best.bulk && !c.bulk) {
-			best = c
+		if !c.way.canOpen() {
+			continue
+		}
+		if c.bulk {
+			second = c
+		} else if first == nil {
+			first = c
 		}
 	}
-	if best == nil {
+	best := first
+	switch {
+	case first == nil && second == nil:
 		if doubted != nil {
 			return nil, doubted.doubt, p.t.Doubt - waited
 		}
 		return nil, nil, 0
-	}
-	if best.bulk { // it does for now
+	case first == nil: // it does for now
+		best = second
 		p.extra(false)
+	case first.quic() || p.cfg.Connections < 2:
+	case second == nil && len(first.streams) >= spreadFrom:
+		p.extra(true)
+	case second != nil && second.big == 0 && len(second.streams) < len(first.streams):
+		best = second
 	}
 	best.streams[m] = true
 	return best, nil, 0
@@ -745,14 +766,22 @@ func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, 
 // takeBulk returns the connection for big transfers and opens it when needed. It returns
 // nil if a stream should stay where it is.
 func (p *pool) takeBulk(from *carrier, m *meter) *carrier {
-	if p.cfg.Connections < 2 || from.bulk {
+	if p.cfg.Connections < 2 {
 		return nil
+	}
+	if from.bulk { // it is there already, and the others should know
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		from.streams[m] = true
+		from.big++
+		return from
 	}
 	for first := true; ; first = false {
 		p.mu.Lock()
 		for _, c := range p.carriers {
 			if c.bulk && c.doubt == nil && c.way.canOpen() {
 				c.streams[m] = true
+				c.big++
 				p.mu.Unlock()
 				return c
 			}
@@ -786,6 +815,14 @@ func (p *pool) extra(bulk bool) <-chan struct{} {
 		close(done)
 	}()
 	return done
+}
+
+// releaseBulk is the opposite of takeBulk.
+func (p *pool) releaseBulk(c *carrier, m *meter) {
+	p.mu.Lock()
+	c.big--
+	p.mu.Unlock()
+	p.release(c, m) // does no harm twice
 }
 
 func (p *pool) release(c *carrier, m *meter) {

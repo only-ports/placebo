@@ -33,6 +33,7 @@ type lineState struct {
 const (
 	governorRounds = 10
 	governorStart  = 3.0                  // times what the line holds, while its speed is not known yet
+	governorGrow   = 2.0                  // when it has turned out to be faster than thought
 	governorSteady = 1.2                  // later
 	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
 	governorFirst  = 256 << 10            // at least, until the speed is known
@@ -92,6 +93,7 @@ func (g *governor) look(waiting int64) {
 	for _, r := range g.rates {
 		g.best = max(g.best, r)
 	}
+	grown := g.best > before*1.1
 	if !g.full && busy {
 		if g.best > before*1.2 {
 			g.grows = 0
@@ -100,11 +102,29 @@ func (g *governor) look(waiting int64) {
 		}
 	}
 	holds := g.best * s.minRTT.Seconds()
-	if g.full {
-		g.limit = int64(governorSteady*holds) + int64(g.piece())
-	} else {
+	switch {
+	case !g.full:
 		g.limit = max(g.limit, int64(governorStart*holds), governorFirst)
+	case grown:
+		g.limit = int64(governorGrow * holds)
+	default:
+		g.limit = int64(governorSteady*holds) + int64(g.piece())
 	}
+}
+
+// learn tells the governor what another connection has found out about the line, so that it
+// does not have to fill the queue once to find it.
+func (g *governor) learn(speed float64, minRTT time.Duration) {
+	if speed <= 0 || minRTT <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.best > 0 {
+		return // it knows better
+	}
+	g.best, g.rates, g.full = speed, []float64{speed}, true
+	g.limit = int64(governorSteady*speed*minRTT.Seconds()) + int64(g.piece())
 }
 
 // piece is how much should be written at once: a lot saves work, but on a slow line it

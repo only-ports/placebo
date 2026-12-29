@@ -38,7 +38,12 @@ func (s *Server) ServeQUIC(c net.PacketConn) error {
 			v := s.welcome(q.RemoteAddr().String(), func() error { return q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
 			state := q.ConnectionState().TLS
 			v.binding, _ = state.ExportKeyingMaterial(bindingLabel, nil, bindingSize)
-			context.AfterFunc(q.Context(), func() { v.Close() })
+			context.AfterFunc(q.Context(), func() {
+				s := q.ConnectionStats()
+				v.in.Store(int64(s.BytesReceived))
+				v.out.Store(int64(s.BytesSent))
+				v.Close()
+			})
 			return context.WithValue(context.WithValue(ctx, visitorKey{}, v), quicKey{}, q)
 		}}
 	if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
@@ -168,9 +173,9 @@ func (p *h3Pipe) cancel() {
 
 func (p *h3Pipe) loose() looseDatagrams { return p.s }
 
-// together tells the connection of one pipe how fast the line is, which a big transfer in
-// the other one has found out. Next to that it could not measure it, and a page would
-// come through slowly.
+// together lets two connections share what they know about the speed of the line. Next to a
+// big transfer the other connection could not measure it, and a page would come through
+// slowly. And a big transfer that moves should not have to fill the queue to find it out.
 func together(small, big pipe) {
 	a, ok := small.(interface{ connection() *quic.Conn })
 	b, ok2 := big.(*h2Stream)
@@ -178,6 +183,10 @@ func together(small, big pipe) {
 		return
 	}
 	if q := a.connection(); q != nil {
+		if b.h.pace != nil {
+			known := q.ConnectionStats()
+			b.h.pace.learn(float64(known.Bandwidth), known.MinRTT)
+		}
 		q.SetLineSpeed(b.h.speed)
 	}
 }
@@ -375,6 +384,8 @@ type h3Way struct {
 	name    string
 	asked   atomic.Bool
 	free    func()
+
+	remember func(rtt time.Duration)
 }
 
 func (w *h3Way) canOpen() bool { return w.quic.Context().Err() == nil }
@@ -382,6 +393,7 @@ func (w *h3Way) over() bool    { return w.quic.Context().Err() != nil }
 
 func (w *h3Way) Close() error {
 	defer w.free()
+	w.remember(w.quic.ConnectionStats().SmoothedRTT)
 	return w.quic.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 }
 
@@ -487,7 +499,7 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 	}
 	w := &watch{}
 	packets := &watchedPackets{raw, w}
-	spec, err := quicSpec()
+	spec, err := quicSpec(time.Duration(p.quicRTT.Load()))
 	if err != nil {
 		raw.Close()
 		return nil, err
@@ -497,6 +509,7 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 	c := p.tlsConfig()
 	c.NextProtos = []string{http3.NextProtoH3}
 	q, err := t.Dial(ctx, raw.RemoteAddr(), c, &quic.Config{MaxIdleTimeout: 30 * time.Second, HandshakeIdleTimeout: p.t.Connect, EnableDatagrams: true,
+		InitialPacketSize: 1250, DisablePathMTUDiscovery: true, // like Chrome, who does not look for more
 		InitialStreamReceiveWindow: 6 << 20, MaxStreamReceiveWindow: 6 << 20, InitialConnectionReceiveWindow: 15 << 20, MaxConnectionReceiveWindow: 15 << 20})
 	if err != nil {
 		free()
@@ -513,12 +526,10 @@ func (p *pool) openQUIC(ctx context.Context, addr string) (*carrier, error) {
 		return nil, err
 	}
 	h := (&http3.Transport{EnableDatagrams: true, DisableCompression: true}).NewClientConn(q)
-	way := &h3Way{quic: q, http: h, watch: w, browser: builtinBrowsers[0], name: p.cfg.Name, free: sync.OnceFunc(free)}
+	way := &h3Way{quic: q, http: h, watch: w, browser: builtinBrowsers[0], name: p.cfg.Name, free: sync.OnceFunc(free),
+		remember: func(rtt time.Duration) { p.quicRTT.Store(int64(rtt)) }}
 	return p.opened(&carrier{addr: quicPrefix + addr, browser: BrowserChrome, watch: w, local: raw.LocalAddr(), hangUp: way.Close, way: way, binding: binding}, start), nil
 }
-
-// quicSpec returns how Chrome opens a connection.
-func quicSpec() (quic.QUICSpec, error) { return quic.QUICID2Spec(quic.QUICChrome_146) }
 
 // quicPrefix tells an address for HTTP/3 from one for the usual HTTPS.
 const quicPrefix = "quic:"

@@ -42,6 +42,24 @@ func (p *pretended) measure() (lineState, bool) {
 	return lineState{acked: uint64(p.settle()), minRTT: p.rtt}, true
 }
 
+// What another connection has found out may be far too little.
+func TestGovernorLearnsAndGrows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := &pretended{rate: 700e6 / 8, rtt: 100 * time.Millisecond}
+		g := &governor{line: line}
+		g.learn(150e6/8, line.rtt)
+		start := time.Now()
+		for time.Since(start) < 3*time.Second {
+			g.pass()
+			line.settle()
+			line.sent += int64(g.atOnce())
+		}
+		if g.best < 0.95*line.rate {
+			t.Errorf("%.0f Mbit/s of 700", g.best*8/1e6)
+		}
+	})
+}
+
 func TestGovernor(t *testing.T) {
 	for name, line := range map[string]*pretended{
 		"usual":         {rate: 100e6 / 8, rtt: 60 * time.Millisecond},

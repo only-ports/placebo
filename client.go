@@ -183,7 +183,7 @@ func (c *Client) Splice(ctx context.Context, app net.Conn, network, address stri
 	defer s.Close()
 	defer context.AfterFunc(ctx, func() { s.Close() })()
 	go func() {
-		if _, err := s.out.ReadFrom(g); err != nil {
+		if err := g.sendRest(&s.out); err != nil {
 			s.Close()
 			return
 		}
@@ -261,7 +261,8 @@ type stream struct {
 	moving  atomic.Bool
 
 	mu    sync.Mutex
-	other *carrier // that it goes on in
+	other *carrier // that it goes on in, or that it is a big transfer of
+	ended bool
 }
 
 func (s *stream) Close() error {
@@ -269,12 +270,34 @@ func (s *stream) Close() error {
 	s.ending.Do(func() {
 		s.client.pool.release(s.carrier, s.meter)
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.other != nil {
-			s.client.pool.release(s.other, s.meter)
-		}
+		s.ended = true
+		s.mu.Unlock()
+		s.dropOther()
 	})
 	return err
+}
+
+// takeOther remembers a connection that this stream counts for as a big transfer. It
+// returns false if the stream is over.
+func (s *stream) takeOther(c *carrier) bool {
+	s.mu.Lock()
+	s.other = c
+	ended := s.ended
+	s.mu.Unlock()
+	if ended {
+		s.dropOther()
+	}
+	return !ended
+}
+
+func (s *stream) dropOther() {
+	s.mu.Lock()
+	c := s.other
+	s.other = nil
+	s.mu.Unlock()
+	if c != nil {
+		s.client.pool.releaseBulk(c, s.meter)
+	}
 }
 
 // received is called for everything that comes. Whether it is better to move is known to
@@ -317,32 +340,45 @@ func (s *stream) goOn() {
 		time.AfterFunc(s.client.pool.t.Spacing, func() { s.moving.Store(false) }) // maybe later
 		return
 	}
-	s.mu.Lock()
-	s.other = c // counted already
-	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), s.client.pool.t.Silence+s.client.pool.t.Ping)
-	defer cancel()
-	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id}.seal(s.client.cfg.Key, c.binding)
-	if !s.promise() {
+	if !s.takeOther(c) || c == s.carrier {
 		return
 	}
+	if !s.ask(c) {
+		s.dropOther()
+	}
+}
+
+// ask tells the server to go on in another connection.
+func (s *stream) ask(c *carrier) bool {
+	if !s.promise() {
+		return false
+	}
+	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id}.seal(s.client.cfg.Key, c.binding)
 	p, err := c.way.open(cookie)
 	if err != nil {
 		s.refuse() // the server has not heard of it
-		return
+		return false
 	}
 	p.later()
-	if fields, err := p.wait(ctx); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), s.client.pool.t.Silence+s.client.pool.t.Ping)
+	defer cancel()
+	fields, err := p.wait(ctx)
+	if err != nil {
 		s.lost() // whether the server has moved is not known
 		p.cancel()
-	} else if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil {
+		return false
+	}
+	if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil {
 		s.refuse()
 		p.cancel()
-	} else if !s.flow.goOn(p) {
-		p.cancel()
-	} else {
-		together(s.pipes[0], p)
+		return false
 	}
+	together(s.first(), p)
+	if !s.flow.goOn(p) {
+		p.cancel()
+		return false
+	}
+	return true
 }
 
 func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request, app opening) (*stream, error) {

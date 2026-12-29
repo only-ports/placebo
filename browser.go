@@ -70,17 +70,8 @@ func newUClient(c net.Conn, cfg *utls.Config, b browser) (*utls.UConn, error) {
 			}
 		// uTLS repeats the sizes and the cipher of the capture, browsers vary them.
 		case *utls.GREASEEncryptedClientHelloExtension:
-			key, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
-			if err != nil {
+			if err := freshECH(e, chrome); err != nil {
 				return nil, err
-			}
-			e.EncapsulatedKey = key.PublicKey().Bytes() // random bytes are not always a key
-			if chrome {
-				e.CandidatePayloadLens = []uint16{128, 160, 192, 224}
-			} else {
-				e.CandidateCipherSuites = []utls.HPKESymmetricCipherSuite{
-					{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM},
-					{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305}}
 			}
 		}
 	}
@@ -95,6 +86,23 @@ func newUClient(c net.Conn, cfg *utls.Config, b browser) (*utls.UConn, error) {
 		reuseX25519(u)
 	}
 	return u, nil
+}
+
+// freshECH makes up the extension that browsers send when there is nothing to hide.
+func freshECH(e *utls.GREASEEncryptedClientHelloExtension, chrome bool) error {
+	key, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
+	if err != nil {
+		return err
+	}
+	e.EncapsulatedKey = key.PublicKey().Bytes() // random bytes are not always a key
+	if chrome {
+		e.CandidatePayloadLens = []uint16{128, 160, 192, 224}
+	} else {
+		e.CandidateCipherSuites = []utls.HPKESymmetricCipherSuite{
+			{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM},
+			{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305}}
+	}
+	return nil
 }
 
 // reuseX25519 offers one key both alone and next to ML-KEM, as Firefox does.

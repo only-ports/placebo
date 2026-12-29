@@ -12,10 +12,16 @@ SOCKS5 client.
 - The server is a real HTTPS website. Whoever opens it without a key, a censor's scanner too, sees the site.
 - The client connects like a current Chrome or Firefox: the first message of TLS is the same byte for byte, apart from the
   parts that are random in the browser too.
-- Every connection of an application is a stream inside of a few long HTTP/2 connections. There is no new handshake with the
-  server for every site, which is where most of the speed comes from.
+- Every connection of an application is a stream inside of two long connections. There is no new handshake with the server for
+  every site, which is where most of the speed comes from.
+- The first of them speaks HTTP/3, like browsers do with sites that offer it. There a lost packet stops only the stream it
+  belongs to, and the packets of a call are not repeated in vain. Networks that block HTTP/3 are common, so after a third of a
+  second without an answer the client goes on by HTTP/2.
+- The second one speaks HTTP/2 and is for big transfers. A download that has carried a few megabytes moves there while it
+  runs: the kernel does that work several times cheaper. The server measures the line and leaves its queues almost empty, so
+  a call or a game next to a download feels nothing of it.
 - The handshake of an application leaves together with the request to the server, so opening an HTTPS site costs one round
-  trip less.
+  trip less. So does the first datagram of a UDP flow, for example a question to a name server.
 - When a connection freezes, the client notices it within seconds and goes on through the next port or address, and if
   needed with the look of another browser.
 
@@ -35,7 +41,7 @@ It is a synthetic test on one laptop. Repeat it with [bench/speed.sh](bench/spee
 
 ## Try it
 
-You need Go 1.27 and a server outside of the censored network with free ports 443 and 8443.
+You need Go 1.27 and a server outside of the censored network with free ports 443 and 8443, both for TCP and UDP.
 
 1. Build the program for the server and copy it there:
 
@@ -79,7 +85,9 @@ How to keep a server running, use a domain and give access to others: [docs/serv
 
 ## Limits
 
-- UDP goes through TCP. Calls work, but on a bad line they suffer more than with a protocol made for UDP.
+- Where HTTP/3 is blocked, UDP goes through TCP. Calls work, but on a bad line they suffer.
+- Big uploads from macOS and Windows stay in HTTP/3, or suffer from lost packets without it: only Linux lets a program choose
+  BBR for TCP.
 - Nothing may end TLS between the client and the server, so it does not work behind a CDN or a web server.
 - The address of the server can still be blocked, like that of any website.
 - The program is a SOCKS5 proxy. It does not catch the traffic of the whole computer.

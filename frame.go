@@ -218,12 +218,19 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 
 // ReadFrom sends all that an application says until its end.
 func (f *frameWriter) ReadFrom(r io.Reader) (total int64, err error) {
-	b := sendBuffers.Get().(*[]byte)
-	defer sendBuffers.Put(b)
+	c, _ := r.(net.Conn)
 	for {
-		n, rerr := r.Read((*b)[headroom:])
+		var b *[]byte
+		var n int
+		var rerr error
+		if c != nil {
+			b, n, rerr = readPooled(c, &sendBuffers, headroom, nil)
+		} else {
+			b, n, rerr = readPlain(r, &sendBuffers, headroom)
+		}
 		if n > 0 {
 			sent, err := f.sendInPlace((*b)[:headroom+n])
+			sendBuffers.Put(b)
 			if total += int64(sent); err != nil {
 				return total, writeError{err}
 			}

@@ -294,7 +294,7 @@ func (c *Client) spliceUDP(ctx context.Context, app net.Conn, r request) error {
 	}
 	defer s.Close()
 	defer context.AfterFunc(ctx, func() { s.Close() })()
-	way := datagramsOf(s.flow, s.pipes[0])
+	way := datagramsOf(s.flow, s.first())
 	in := collect(way.readDatagram, quiet.broken)
 	go func() {
 		_, _ = out.deliver(way.writeDatagram)

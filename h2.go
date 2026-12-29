@@ -127,8 +127,12 @@ type h2Stream struct {
 	onLost  func()
 	err     error
 
-	bulk    bool // lets others go first
-	granted int  // of begin, not used yet
+	granted int // of begin, not used yet
+
+	bulk     bool // lets others go first
+	moved    bool // from another connection, because it is a big transfer
+	run      int  // bytes sent without a pause
+	lastSent time.Time
 }
 
 func (h *h2Conn) stream(id uint32) *h2Stream { // h.mu is held
@@ -317,12 +321,29 @@ func (h *h2Conn) ping(ctx context.Context) error {
 }
 
 // later lets the other streams of the connection go first.
-func (s *h2Stream) later() { s.bulk = true }
+func (s *h2Stream) later() { s.bulk, s.moved = true, true }
+
+const (
+	bulkFrom  = 256 << 10 // bytes without a pause
+	bulkPause = 2 * time.Second
+)
+
+// weigh finds out if the stream is a big transfer.
+func (s *h2Stream) weigh(n int) {
+	now := time.Now()
+	if now.Sub(s.lastSent) > bulkPause {
+		s.run = 0
+	}
+	s.lastSent = now
+	s.run += n
+	s.bulk = s.moved || s.run > bulkFrom
+}
 
 // begin reserves the right to send frames with least to want bytes in them and waits
 // for it. The caller sends them with frame and then calls end.
 func (s *h2Stream) begin(least, want int) (int, error) {
 	h := s.h
+	s.weigh(want)
 	if s.bulk && h.pace != nil {
 		h.pace.pass()
 		want = max(least, min(want, h.pace.atOnce()+frameHeader))
@@ -493,14 +514,13 @@ func (h *h2Conn) read(s *h2Stream, n int) {
 	if broken || conn == 0 && stream == 0 {
 		return
 	}
-	var b []byte
-	if conn > 0 {
-		b = appendH2Frame(b, h2WindowUpdate, 0, 0, binary.BigEndian.AppendUint32(nil, uint32(conn)))
-	}
+	// In a TLS record each, like a browser does.
 	if stream > 0 {
-		b = appendH2Frame(b, h2WindowUpdate, 0, s.id, binary.BigEndian.AppendUint32(nil, uint32(stream)))
+		_ = h.control(h2WindowUpdate, 0, s.id, binary.BigEndian.AppendUint32(nil, uint32(stream)))
 	}
-	_ = h.write(b)
+	if conn > 0 {
+		_ = h.control(h2WindowUpdate, 0, 0, binary.BigEndian.AppendUint32(nil, uint32(conn)))
+	}
 }
 
 // wait returns the headers of the answer.

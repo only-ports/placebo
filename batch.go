@@ -1,6 +1,7 @@
 package placebo
 
 import (
+	"io"
 	"net"
 	"sync"
 )
@@ -97,11 +98,11 @@ func (s *recordScanner) scan(p []byte) {
 	}
 }
 
-func readPlain(c net.Conn) (*[]byte, int, error) {
-	b := readBuffers.Get().(*[]byte)
-	n, err := c.Read(*b)
-	if n == 0 {
-		readBuffers.Put(b)
+func readPlain(r io.Reader, pool *sync.Pool, skip int) (*[]byte, int, error) {
+	b := pool.Get().(*[]byte)
+	n, err := r.Read((*b)[skip:])
+	if n <= 0 {
+		pool.Put(b)
 		return nil, 0, err
 	}
 	return b, n, nil

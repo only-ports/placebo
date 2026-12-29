@@ -53,7 +53,7 @@ func newConn(s *stream, r request) *conn {
 		pending: make(chan result, 1), closed: make(chan struct{})}
 	c.linger.Store(int64(closeLinger))
 	if c.udp {
-		c.way = datagramsOf(s.flow, s.pipes[0])
+		c.way = datagramsOf(s.flow, s.first())
 	}
 	return c
 }
