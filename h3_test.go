@@ -257,3 +257,48 @@ func TestQUICRemovedKey(t *testing.T) {
 		t.Errorf("a removed key goes on: %v", err)
 	}
 }
+
+// A call must not notice single losses, nor hear anything twice.
+func TestRepeatedDatagrams(t *testing.T) {
+	var r repeater
+	var s sieve
+	now := time.Now()
+	var got []byte
+	for i := range 200 {
+		b := r.pack([]byte{byte(i), 1, 2}, now)
+		now = now.Add(20 * time.Millisecond)
+		if i%3 == 2 {
+			continue // lost
+		}
+		for _, d := range s.fresh(b) {
+			got = append(got, d[0])
+		}
+		if s.fresh(b) != nil {
+			t.Fatal("the same packet counts twice")
+		}
+	}
+	for i, x := range got {
+		if int(x) != i {
+			t.Fatalf("number %d came as %d", x, i)
+		}
+	}
+	if len(got) < 199 {
+		t.Errorf("%d of 200", len(got))
+	}
+	// A transfer is not repeated, and neither is what is large.
+	r = repeater{}
+	size := 0
+	for range 1000 {
+		size += len(r.pack(make([]byte, 100), now))
+		now = now.Add(time.Millisecond)
+	}
+	if size > 115*1000 {
+		t.Errorf("%d bytes for 100000", size)
+	}
+	if n := len(r.pack(make([]byte, 1000), now)); n > 1004 {
+		t.Error(n)
+	}
+	for _, b := range [][]byte{nil, {1}, {1, 2, 3}, {0, 9, 255, 255, 1}} {
+		s.fresh(b)
+	}
+}

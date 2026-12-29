@@ -131,7 +131,10 @@ target has nothing more to send and ends the whole stream: what the client sends
 
 **UDP.** Every data frame is one datagram, an empty one too. In HTTP/3 both sides should send a datagram as an HTTP datagram
 of the request (RFC 9297) instead if it fits into a packet: then it is not repeated when it is lost and does not hold up the
-others. A receiver takes both. Datagrams that do not fit into a frame are dropped.
+others. A receiver takes both. Such an HTTP datagram begins with a number of 2 bytes, one more for every next one in this direction.
+Then come one or more datagrams, each as its length in 2 bytes and its content: first the one with this number, then the one
+with the number before, and so on. That way a small datagram of a call can be repeated together with the next one. A receiver
+passes on every number once. Datagrams that do not fit into a frame are dropped.
 A flow ends when the client ends the request body, and answers still on the way are lost then. A server also ends a flow after
 a while without datagrams, two minutes by default.
 

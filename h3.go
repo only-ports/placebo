@@ -3,11 +3,13 @@ package placebo
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -193,6 +195,8 @@ type mixedDatagrams struct {
 	in    chan []byte
 	over  chan struct{} // closed when the stream has ended
 	err   error         // why
+
+	repeat repeater // of the writer
 }
 
 func newMixedDatagrams(framed framedDatagrams, loose looseDatagrams) *mixedDatagrams {
@@ -212,15 +216,18 @@ func newMixedDatagrams(framed framedDatagrams, loose looseDatagrams) *mixedDatag
 		}
 	}()
 	go func() {
+		var seen sieve
 		for {
 			p, err := loose.ReceiveDatagram(ctx)
 			if err != nil {
 				return
 			}
-			select {
-			case m.in <- p:
-			case <-ctx.Done():
-				return
+			for _, d := range seen.fresh(p) {
+				select {
+				case m.in <- d:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -242,7 +249,7 @@ func (m *mixedDatagrams) readDatagram(p []byte) (int, error) {
 }
 
 func (m *mixedDatagrams) writeDatagram(p []byte) (int, error) {
-	err := m.loose.SendDatagram(p)
+	err := m.loose.SendDatagram(m.repeat.pack(p, time.Now()))
 	var large *quic.DatagramTooLargeError
 	if errors.As(err, &large) {
 		return m.framedDatagrams.writeDatagram(p)
@@ -251,6 +258,94 @@ func (m *mixedDatagrams) writeDatagram(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// A loose datagram has a number, and may carry the one before it once more. For a call
+// that makes a gap in the sound out of two losses in a row instead of one, and costs a
+// few kilobytes a second. Nothing of it can be seen from outside: the packets are as many
+// as before.
+const (
+	repeatUpTo   = 400                    // bytes, of both together
+	repeatWithin = 100 * time.Millisecond // later it is of no use
+	repeatBelow  = 200                    // datagrams per second, more of them are a transfer
+)
+
+type repeater struct {
+	number uint16
+	last   []byte
+	at     time.Time
+	calm   float64 // seconds between datagrams, on average
+}
+
+func (r *repeater) pack(p []byte, now time.Time) []byte {
+	r.number++
+	b := binary.BigEndian.AppendUint16(make([]byte, 0, 6+len(p)+len(r.last)), r.number)
+	b = append(binary.BigEndian.AppendUint16(b, uint16(len(p))), p...)
+	passed := now.Sub(r.at)
+	r.calm += (min(passed.Seconds(), 1) - r.calm) / 8
+	if r.last != nil && passed < repeatWithin && r.calm > 1.0/repeatBelow && len(p)+len(r.last) <= repeatUpTo {
+		b = append(binary.BigEndian.AppendUint16(b, uint16(len(r.last))), r.last...)
+	}
+	r.last, r.at = nil, now
+	if len(p) < repeatUpTo {
+		r.last = append([]byte{}, p...)
+	}
+	return b
+}
+
+// sieve lets every datagram through once.
+type sieve struct {
+	newest uint16
+	seen   uint64 // the newest one is the lowest bit
+	any    bool
+}
+
+// fresh returns what has not come before, the oldest first.
+func (s *sieve) fresh(b []byte) [][]byte {
+	if len(b) < 4 {
+		return nil
+	}
+	number := binary.BigEndian.Uint16(b)
+	b = b[2:]
+	var out [][]byte
+	for len(b) >= 2 {
+		size := int(binary.BigEndian.Uint16(b))
+		if b = b[2:]; size > len(b) {
+			break
+		}
+		if s.first(number) {
+			out = append(out, b[:size:size])
+		}
+		b = b[size:]
+		number--
+	}
+	slices.Reverse(out)
+	return out
+}
+
+func (s *sieve) first(number uint16) bool {
+	if !s.any {
+		s.any, s.newest, s.seen = true, number, 1
+		return true
+	}
+	ahead := int16(number - s.newest)
+	if ahead > 0 {
+		s.newest = number
+		if ahead >= 64 {
+			s.seen = 0
+		} else {
+			s.seen <<= ahead
+		}
+		s.seen |= 1
+		return true
+	}
+	if ahead <= -64 {
+		return true // so late that nobody knows
+	}
+	bit := uint64(1) << -ahead
+	known := s.seen&bit != 0
+	s.seen |= bit
+	return !known
 }
 
 // h3Way is a connection of a client.
