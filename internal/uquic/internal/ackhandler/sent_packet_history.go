@@ -111,6 +111,19 @@ func (h *sentPacketHistory) FirstOutstanding() (protocol.PacketNumber, *packet) 
 	return protocol.InvalidPacketNumber, nil
 }
 
+// LastOutstanding returns the last outstanding packet if there is data of a stream in it.
+func (h *sentPacketHistory) LastOutstanding() (protocol.PacketNumber, *packet) {
+	for i := len(h.packets) - 1; i >= 0; i-- {
+		if p := h.packets[i]; p != nil {
+			if !p.Outstanding() || len(p.StreamFrames) == 0 {
+				break
+			}
+			return h.firstPacketNumber + protocol.PacketNumber(i), p
+		}
+	}
+	return protocol.InvalidPacketNumber, nil
+}
+
 // FirstOutstandingPathProbe returns the first outstanding path probe packet
 func (h *sentPacketHistory) FirstOutstandingPathProbe() (protocol.PacketNumber, *packet) {
 	if len(h.pathProbePackets) == 0 {

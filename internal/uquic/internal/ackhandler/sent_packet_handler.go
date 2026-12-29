@@ -3,6 +3,7 @@ package ackhandler
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/only-ports/placebo/internal/uquic/internal/congestion"
@@ -107,6 +108,11 @@ type sentPacketHandler struct {
 	ecnTracker ecnHandler
 
 	perspective protocol.Perspective
+
+	tailAt   monotime.Time // when to repeat the last packet, zero for never
+	tailOf   protocol.PacketNumber
+	tailDone protocol.PacketNumber
+	tailNow  bool // the next probe repeats the last packet
 
 	qlogger     qlogwriter.Recorder
 	lastMetrics qlog.MetricsUpdated
@@ -689,6 +695,9 @@ func (h *sentPacketHandler) hasOutstandingCryptoPackets() bool {
 func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 	oldAlarm := h.alarm // only needed in case tracing is enabled
 	newAlarm := h.lossDetectionTime(now)
+	if !h.tailAt.IsZero() && !newAlarm.Time.IsZero() && h.tailAt.Before(newAlarm.Time) {
+		newAlarm = alarmTimer{Time: h.tailAt, TimerType: qlog.TimerTypePTO, EncryptionLevel: protocol.Encryption1RTT}
+	}
 	h.alarm = newAlarm
 
 	hasAlarm := !newAlarm.Time.IsZero()
@@ -860,6 +869,16 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	defer h.setLossDetectionTimer(now)
 
+	if !h.tailAt.IsZero() && !now.Before(h.tailAt) {
+		h.tailAt = 0
+		if pn, p := h.appDataPackets.history.LastOutstanding(); p != nil && pn == h.tailOf && h.numProbesToSend == 0 {
+			h.tailNow = true
+			h.numProbesToSend = 1
+			h.ptoMode = SendPTOAppData
+		}
+		return nil
+	}
+
 	if h.handshakeConfirmed {
 		h.detectLostPathProbes(now)
 	}
@@ -1026,7 +1045,19 @@ func (h *sentPacketHandler) SetLineSpeed(known func() float64) {
 	}
 }
 
+// tailRepeat repeats the last packet of a burst shortly after it: when that one is lost,
+// nothing that comes later tells about it, and it would take a whole timeout to notice.
+const tailRepeat = false
+
 func (h *sentPacketHandler) AppLimited() {
+	if tailRepeat && h.handshakeConfirmed && h.appDataPackets.history.HasOutstandingPackets() {
+		if pn, p := h.appDataPackets.history.LastOutstanding(); p != nil && pn > h.tailDone && h.numProbesToSend == 0 {
+			h.tailDone = pn + 1 // the repeated one is not repeated again
+			h.tailOf = pn
+			h.tailAt = monotime.Now().Add(time.Duration(3+rand.IntN(5)) * time.Millisecond)
+			h.setLossDetectionTimer(monotime.Now())
+		}
+	}
 	if c, ok := h.congestion.(interface{ OnAppLimited(protocol.ByteCount) }); ok {
 		c.OnAppLimited(h.bytesInFlight)
 	}
@@ -1046,6 +1077,12 @@ func (h *sentPacketHandler) isAmplificationLimited() bool {
 func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) bool {
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	pn, p := pnSpace.history.FirstOutstanding()
+	if h.tailNow {
+		h.tailNow = false
+		if pn, p = pnSpace.history.LastOutstanding(); pn != h.tailOf {
+			p = nil
+		}
+	}
 	if p == nil {
 		return false
 	}
