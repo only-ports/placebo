@@ -133,7 +133,11 @@ func (b *backlog) close(err error) {
 
 // next returns the oldest datagram that is not stale. The newest one is never
 // stale: a lonely question is worth asking late.
-func (b *backlog) next() ([]byte, error) {
+func (b *backlog) next() ([]byte, error) { return b.nextUnless(nil) }
+
+var errStopped = errors.New("nobody needs it any more")
+
+func (b *backlog) nextUnless(stop <-chan struct{}) ([]byte, error) {
 	for {
 		b.mu.Lock()
 		for len(b.items) > 1 && time.Since(b.items[0].at) > staleAfter {
@@ -150,9 +154,44 @@ func (b *backlog) next() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		<-b.more
+		select {
+		case <-b.more:
+		case <-stop:
+			return nil, errStopped
+		}
 	}
 }
+
+// firstDatagrams go to the server together with the request for a flow, which saves a
+// round trip on every question to a name server. They may come twice if the request has to
+// be repeated, but datagrams do that anyway.
+type firstDatagrams struct {
+	from *backlog
+	kept [][]byte
+}
+
+const maxFirst = 4
+
+func (f *firstDatagrams) sendEarly(w *frameWriter, answered <-chan struct{}) bool {
+	for _, p := range f.kept {
+		if _, err := w.writeDatagram(p); err != nil {
+			return false
+		}
+	}
+	for len(f.kept) < maxFirst {
+		p, err := f.from.nextUnless(answered)
+		if err != nil {
+			break
+		}
+		f.kept = append(f.kept, p)
+		if _, err := w.writeDatagram(p); err != nil {
+			return false
+		}
+	}
+	return len(f.kept) > 0
+}
+
+func (f *firstDatagrams) wasSent() { f.kept = nil }
 
 // deliver sends the datagrams until one of the sides fails and counts them.
 func (b *backlog) deliver(write func([]byte) (int, error)) (int, error) {
@@ -249,7 +288,7 @@ func (c *Client) spliceUDP(ctx context.Context, app net.Conn, r request) error {
 	out := collect(app.Read, quiet.broken)
 	defer out.close(net.ErrClosed)
 	defer context.AfterFunc(ctx, func() { out.close(ctx.Err()) })()
-	s, err := c.open(ctx, r, nil)
+	s, err := c.open(ctx, r, &firstDatagrams{from: out})
 	if err != nil {
 		return err
 	}

@@ -17,18 +17,21 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// meter measures the current run of a stream: what it moved without a pause, in bytes.
-type meter struct {
-	udp       bool
-	run, last atomic.Int64
+// run measures what one direction of a stream moves without a pause, in bytes.
+type run struct{ bytes, last atomic.Int64 }
+
+func (r *run) add(n int, pause time.Duration) int64 {
+	now := time.Now().UnixNano()
+	if now-r.last.Swap(now) > int64(pause) {
+		r.bytes.Store(0)
+	}
+	return r.bytes.Add(int64(n))
 }
 
-func (m *meter) add(n int, pause time.Duration) {
-	now := time.Now().UnixNano()
-	if now-m.last.Swap(now) > int64(pause) {
-		m.run.Store(0)
-	}
-	m.run.Add(int64(n))
+// meter belongs to a stream.
+type meter struct {
+	udp      bool
+	down, up run
 }
 
 // way is a connection that takes requests.
@@ -171,6 +174,8 @@ func (p *pool) forget(c *carrier) {
 }
 
 func (c *carrier) close() { _ = c.hangUp() }
+
+func (c *carrier) quic() bool { return strings.HasPrefix(c.addr, quicPrefix) }
 
 // suspect stops giving streams to a connection until it answers; p.mu is held.
 func (c *carrier) suspect() {

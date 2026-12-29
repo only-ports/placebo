@@ -111,7 +111,30 @@ func TestQUIC(t *testing.T) {
 	}
 }
 
+// withBBR runs a test as if the kernel had BBR or not.
+func withBBR(t *testing.T, has bool) {
+	old := kernelHasBBR
+	kernelHasBBR = func() bool { return has }
+	t.Cleanup(func() { kernelHasBBR = old })
+}
+
+func TestBigTransfersStayInQUIC(t *testing.T) {
+	withBBR(t, false)
+	w, _ := quicWorld(t, nil)
+	if err := w.roundTrip(t, echoServer(t), 3<<20); err != nil {
+		t.Error(err)
+	}
+	w.pool.mu.Lock()
+	defer w.pool.mu.Unlock()
+	for _, c := range w.pool.carriers {
+		if !c.quic() && c.watch.in.Load() > 100<<10 {
+			t.Error("the transfer went to TCP without BBR")
+		}
+	}
+}
+
 func TestQUICGivesBigTransfersToTCP(t *testing.T) {
+	withBBR(t, true)
 	w, _ := quicWorld(t, nil)
 	echo := echoServer(t)
 	var all sync.WaitGroup

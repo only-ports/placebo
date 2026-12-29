@@ -581,9 +581,9 @@ func TestBigTransfersMove(t *testing.T) {
 		w.pool.mu.Unlock()
 		time.Sleep(200 * time.Millisecond)
 		w.pool.drop(first)
-		before := s.meter.last.Load()
+		before := s.meter.down.last.Load()
 		time.Sleep(200 * time.Millisecond)
-		if s.meter.last.Load() == before {
+		if s.meter.down.last.Load() == before {
 			t.Error("the download ended")
 		}
 		if err := w.roundTrip(t, echoServer(t), 10); err != nil {

@@ -395,6 +395,10 @@ func (s *Server) goOn(p pipe, access Access, req request, answer func(error) boo
 		answer(&Error{Reason: ReasonFailed})
 		return
 	}
+	if _, quic := f.pipes[0].(*h3Pipe); quic && !kernelHasBBR() {
+		answer(&Error{Reason: ReasonUnsupported}) // it is better off where it is
+		return
+	}
 	if st, ok := p.(interface{ later() }); ok {
 		st.later()
 	}

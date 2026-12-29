@@ -240,3 +240,27 @@ func TestCallSurvivesOutage(t *testing.T) {
 		t.Errorf("silence for %v: %v", time.Since(start), err)
 	}
 }
+
+// A question goes with the request and does not wait for the answer to that.
+func TestFirstDatagramGoesEarly(t *testing.T) {
+	w := newWorld(t, nil)
+	if err := w.roundTrip(t, echoServer(t), 10); err != nil {
+		t.Fatal(err)
+	}
+	w.paths[0].lag.Store(500) // the answer needs that long
+	target, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	app, inside := udpPair(t)
+	go func() { _ = w.client.Splice(t.Context(), inside, "udp", target.LocalAddr().String()) }()
+	if _, err := app.Write([]byte("who")); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 100)
+	_ = target.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, _, err := target.ReadFrom(b); err != nil || string(b[:n]) != "who" {
+		t.Errorf("%q, %v", b[:n], err)
+	}
+}

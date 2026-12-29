@@ -222,7 +222,7 @@ const attempts = 3
 // open opens a stream for an application that may have sent something already. Only
 // its handshake goes out before the answer, so a frozen connection can be replaced
 // here without anybody noticing.
-func (c *Client) open(ctx context.Context, r request, app *greeting) (*stream, error) {
+func (c *Client) open(ctx context.Context, r request, app opening) (*stream, error) {
 	var last error
 	for range attempts {
 		m := &meter{udp: r.kind == kindUDP}
@@ -274,11 +274,19 @@ func (s *stream) Close() error {
 	return err
 }
 
-// count is called for everything that goes in either direction.
-func (s *stream) count(n int) {
+// received is called for everything that comes.
+func (s *stream) received(n int) { s.count(&s.meter.down, n) }
+
+// sent is called for everything that goes.
+func (s *stream) sent(n int) {
+	if !s.carrier.quic() || kernelHasBBR() {
+		s.count(&s.meter.up, n)
+	}
+}
+
+func (s *stream) count(r *run, n int) {
 	t := s.client.pool.t
-	s.meter.add(n, t.Pause)
-	if s.id != (streamID{}) && s.meter.run.Load() >= t.Heavy && s.moving.CompareAndSwap(false, true) {
+	if r.add(n, t.Pause) >= t.Heavy && s.id != (streamID{}) && s.moving.CompareAndSwap(false, true) {
 		go s.goOn()
 	}
 }
@@ -310,7 +318,7 @@ func (s *stream) goOn() {
 	}
 }
 
-func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request, app *greeting) (*stream, error) {
+func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request, app opening) (*stream, error) {
 	if r.kind == kindTCP {
 		_, _ = rand.Read(r.stream[:])
 	}
@@ -321,10 +329,9 @@ func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request
 		return nil, err
 	}
 	s := &stream{flow: newFlow(p), client: c, id: r.stream, meter: m, carrier: conn, local: conn.local}
-	s.in.count = s.count
-	s.out.count = s.count
+	s.in.count, s.out.count = s.received, s.sent
 	answered, early := make(chan struct{}), make(chan bool, 1)
-	go func() { early <- app.sendEarly(&s.out, answered) }()
+	go func() { early <- app != nil && app.sendEarly(&s.out, answered) }()
 	fields, err := p.wait(ctx)
 	close(answered)
 	if err == nil {
@@ -336,7 +343,7 @@ func (c *Client) request(ctx context.Context, conn *carrier, m *meter, r request
 		return nil, err
 	}
 	if <-early {
-		app.first = app.first[app.hello:]
+		app.wasSent()
 	}
 	return s, nil
 }

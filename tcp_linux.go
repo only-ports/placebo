@@ -2,6 +2,7 @@ package placebo
 
 import (
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,6 +15,17 @@ func useBBR(_, _ string, c syscall.RawConn) error {
 		_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
 	})
 }
+
+// kernelHasBBR tells whether TCP can send well where packets are lost. Without that big
+// transfers are better off in QUIC, whatever they cost there.
+var kernelHasBBR = sync.OnceValue(func() bool {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	return unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr") == nil
+})
 
 // maxUnsent is how much may wait in the kernel behind what is already on its way.
 const maxUnsent = 64 << 10
@@ -40,6 +52,7 @@ func tune(c net.Conn) {
 	}
 	if raw, err := t.SyscallConn(); err == nil {
 		_ = raw.Control(func(fd uintptr) {
+			_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
 			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, maxUnsent)
 			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(maxSilence.Milliseconds()))
 		})

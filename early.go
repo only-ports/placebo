@@ -5,6 +5,12 @@ import (
 	"net"
 )
 
+// opening is what may go to the server before it has answered.
+type opening interface {
+	sendEarly(w *frameWriter, answered <-chan struct{}) bool // tells whether something has gone
+	wasSent()                                                // the server has it
+}
+
 // greeting is a connection of an application whose first TLS record goes to the
 // server together with the request for a stream. That saves a round trip on every
 // connection. Nothing but a handshake may go so early: the request is repeated if
@@ -59,9 +65,6 @@ func (g *greeting) Read(p []byte) (int, error) {
 
 // sendEarly writes the handshake unless the server answers before it comes.
 func (g *greeting) sendEarly(w *frameWriter, answered <-chan struct{}) bool {
-	if g == nil {
-		return false
-	}
 	select {
 	case <-g.ready:
 	case <-answered:
@@ -73,3 +76,5 @@ func (g *greeting) sendEarly(w *frameWriter, answered <-chan struct{}) bool {
 	_, err := w.Write(g.first[:g.hello])
 	return err == nil
 }
+
+func (g *greeting) wasSent() { g.first = g.first[g.hello:] }
