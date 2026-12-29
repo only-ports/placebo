@@ -26,6 +26,9 @@ func NewReceivedPacketHandler(logger utils.Logger) *ReceivedPacketHandler {
 	}
 }
 
+// AckLikeChrome makes acknowledgements as rare as those of Chrome.
+func (h *ReceivedPacketHandler) AckLikeChrome(rtt *utils.RTTStats) { h.appDataPackets.lazy = rtt }
+
 func (h *ReceivedPacketHandler) ReceivedPacket(
 	pn protocol.PacketNumber,
 	ecn protocol.ECN,

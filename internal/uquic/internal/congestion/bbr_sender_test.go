@@ -21,6 +21,7 @@ type line struct {
 	chunk protocol.ByteCount // that the application has ready at once, 0 means no end
 	pause time.Duration      // before the next one
 	quiet time.Duration      // little to send for so long at first
+	acks  int                // packets before an acknowledgement, 2 by default
 }
 
 type simEvent struct {
@@ -136,10 +137,10 @@ func simulate(l line, last time.Duration) simResult {
 		if now > warm {
 			counted += simPacket
 		}
-		if unacked = append(unacked, n); len(unacked) >= 2 {
+		if unacked = append(unacked, n); len(unacked) >= max(l.acks, 2) {
 			ack()
 		} else {
-			after(25*time.Millisecond, func() {
+			after(15*time.Millisecond, func() {
 				if len(unacked) > 0 && unacked[0] == n {
 					ack()
 				}
@@ -232,6 +233,8 @@ func TestBBR(t *testing.T) {
 		"fast and near":   {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000}, 0.85, 10 * time.Millisecond},
 		"fast and far":    {line{rate: 400 * mbit, delay: 55 * time.Millisecond, queue: 5000}, 0.85, 50 * time.Millisecond},
 		"after silence":   {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, quiet: 3 * time.Second}, 0.9, 30 * time.Millisecond},
+		"rare acks":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, acks: 10}, 0.9, 30 * time.Millisecond},
+		"rare acks, fast": {line{rate: 700 * mbit, delay: 5 * time.Millisecond, queue: 2000, acks: 10}, 0.85, 10 * time.Millisecond},
 		"in pieces":       {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, chunk: 64 << 10, pause: 100 * time.Microsecond}, 0.85, 30 * time.Millisecond},
 		"in pieces, loss": {line{rate: 100 * mbit, delay: 30 * time.Millisecond, queue: 1000, loss: 0.01, chunk: 64 << 10, pause: 300 * time.Microsecond}, 0.85, 30 * time.Millisecond},
 	} {

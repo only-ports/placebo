@@ -78,6 +78,13 @@ func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber)
 // number of ack-eliciting packets received before sending an ACK
 const packetsBeforeAck = 2
 
+const (
+	lazyAfter            = 100 // packets
+	lazyPacketsBeforeAck = 10
+)
+
+func (h *appDataReceivedPacketTracker) isLazy() bool { return h.lazy != nil && h.received > lazyAfter }
+
 // The appDataReceivedPacketTracker tracks packets received in the Application Data packet number space.
 // It waits until at least 2 packets were received before queueing an ACK, or until the max_ack_delay was reached.
 type appDataReceivedPacketTracker struct {
@@ -93,6 +100,10 @@ type appDataReceivedPacketTracker struct {
 
 	ackElicitingPacketsReceivedSinceLastAck int
 	ackAlarm                                monotime.Time
+
+	// Chrome acknowledges every second packet at first and gets lazy later.
+	lazy     *utils.RTTStats // nil means never
+	received int
 
 	logger utils.Logger
 }
@@ -123,9 +134,14 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 		h.ackQueued = true
 		h.ackAlarm = 0 // cancel the ack alarm
 	}
-	if !h.ackQueued {
+	h.received++
+	if !h.ackQueued && (h.ackAlarm.IsZero() || !h.isLazy()) {
 		// No ACK queued, but we'll need to acknowledge the packet after max_ack_delay.
-		h.ackAlarm = rcvTime.Add(h.maxAckDelay)
+		delay := h.maxAckDelay
+		if h.isLazy() && h.lazy.MinRTT() > 0 {
+			delay = min(delay, max(h.lazy.MinRTT()/4, protocol.TimerGranularity))
+		}
+		h.ackAlarm = rcvTime.Add(delay)
 		if h.logger.Debug() {
 			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", h.maxAckDelay)
 		}
@@ -184,7 +200,11 @@ func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, 
 	}
 
 	// send an ACK every 2 ack-eliciting packets
-	if h.ackElicitingPacketsReceivedSinceLastAck >= packetsBeforeAck {
+	enough := packetsBeforeAck
+	if h.isLazy() {
+		enough = lazyPacketsBeforeAck
+	}
+	if h.ackElicitingPacketsReceivedSinceLastAck >= enough {
 		if h.logger.Debug() {
 			h.logger.Debugf("\tQueueing ACK because packet %d packets were received after the last ACK (using initial threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, packetsBeforeAck)
 		}
