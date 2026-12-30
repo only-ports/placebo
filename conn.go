@@ -82,7 +82,6 @@ func (c *conn) Close() error {
 			c.s.Close()
 			return
 		}
-		_ = c.s.CloseWrite()
 		go c.finish(wait)
 	})
 	return nil
@@ -92,6 +91,7 @@ func (c *conn) Close() error {
 func (c *conn) finish(wait time.Duration) {
 	defer c.s.Close()
 	defer time.AfterFunc(wait, func() { c.s.Close() }).Stop()
+	_ = c.s.CloseWrite()
 	c.reading.Lock()
 	defer c.reading.Unlock()
 	if c.waiting {

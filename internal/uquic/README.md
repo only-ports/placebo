@@ -13,7 +13,10 @@ What is different here:
   application has nothing to send (`AppLimited`).
 - A client acknowledges as rarely as Chrome does: every second packet at first, every tenth after a hundred
   (`received_packet_tracker.go`).
-- `Conn.Ping` asks the other side for a sign of life.
+- `Conn.Ping` asks the other side for a sign of life. `Conn.Trust` lets a peer send more than the transport parameters have said,
+  which everybody sees.
+- A datagram that waits is sent even when the window is full, one packet in 5 ms at most: a call must not stop because of a
+  transfer (`Conn.sendUrgent`).
 - Fixed: a connection ended when a probe was due and all that could be repeated in it belonged to cancelled streams
   (`u_packet_packer.go`).
 - The number of later packets that make a packet lost grows when it was wrong (`sent_packet_handler.go`).

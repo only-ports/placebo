@@ -356,6 +356,13 @@ func (s *stream) goOn() {
 	case nil:
 		time.AfterFunc(s.client.pool.t.Spacing, func() { s.moving.Store(false) }) // maybe later
 	case s.carrier:
+		s.mu.Lock()
+		ended := s.ended
+		s.mu.Unlock()
+		if ended { // while this was going on
+			s.client.pool.release(c, s.meter)
+			return
+		}
 		time.AfterFunc(settles, func() { s.moving.Store(false) }) // the line may turn out to be wide
 	default:
 		s.goTo(c)

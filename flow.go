@@ -123,6 +123,7 @@ func (f *flow) Close() error {
 	for _, p := range pipes {
 		p.cancel()
 	}
+	f.out.abandon()
 	return nil
 }
 

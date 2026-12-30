@@ -165,6 +165,18 @@ func (m *incomingStreamsMap[T]) DeleteStream(id protocol.StreamID) error {
 	return nil
 }
 
+// Allow lets the peer have more streams at once.
+func (m *incomingStreamsMap[T]) Allow(streams uint64) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if streams <= m.maxNumStreams {
+		return
+	}
+	m.maxNumStreams = streams
+	m.maxStream = m.nextStreamToOpen + 4*protocol.StreamID(streams-uint64(len(m.streams))-1)
+	m.queueMaxStreamID(&wire.MaxStreamsFrame{Type: m.streamType, MaxStreamNum: m.maxStream.StreamNum()})
+}
+
 func (m *incomingStreamsMap[T]) deleteStream(id protocol.StreamID) error {
 	if _, ok := m.streams[id]; !ok {
 		return fmt.Errorf("tried to delete unknown incoming stream %d", id)

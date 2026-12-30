@@ -207,6 +207,9 @@ outside, without any key. The numbers are from connections of Chrome 159 to a te
   10 `PING` frames and padding between them in any order. The order of extensions and of transport parameters is random. The
   client does not acknowledge the first packet of the server on its own, never sends packets of more than 1250 bytes, and
   acknowledges every second packet at first and every tenth after a hundred.
+- **The server.** Strangers can open a connection and read everything the server says first: the settings and windows of HTTP/2,
+  the transport parameters of QUIC, and the order of all that. It should be what the usual server says that it pretends to be.
+  If clients need larger windows, the server tells them after the first request with a valid signature.
 - **Connections.** Two at once to a server at most, and one by HTTP/3 next to them. Some networks stop a client that opens a
   fourth one by TCP within a minute.
 

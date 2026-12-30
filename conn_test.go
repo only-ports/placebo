@@ -250,3 +250,32 @@ func TestCloseStopsDownload(t *testing.T) {
 		t.Error("the download goes on for nobody")
 	}
 }
+
+// Close must not wait for a Write that waits for a target that does not read.
+func TestCloseDuringBlockedWrite(t *testing.T) {
+	w := newWorld(t, nil)
+	c, err := w.client.DialContext(t.Context(), "tcp", silentServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		for {
+			if _, err := c.Write(make([]byte, 1<<20)); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // until everything is full
+	start := time.Now()
+	c.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("it took %v", d)
+	}
+	select {
+	case <-written:
+	case <-time.After(3 * time.Second):
+		t.Error("the writer still waits")
+	}
+}

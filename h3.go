@@ -31,9 +31,8 @@ import (
 func (s *Server) ServeQUIC(c net.PacketConn) error {
 	tuning := s.cfg.Tuning
 	h := &http3.Server{Handler: http.HandlerFunc(s.serveH3), TLSConfig: quicTLS(s.tls), EnableDatagrams: true, IdleTimeout: tuning.Idle,
-		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, MaxIncomingStreams: int64(tuning.Streams), EnableDatagrams: true,
-			InitialStreamReceiveWindow: uint64(serverWindows.stream) / 2, MaxStreamReceiveWindow: 16 << 20,
-			InitialConnectionReceiveWindow: uint64(serverWindows.conn) / 2, MaxConnectionReceiveWindow: uint64(serverWindows.conn)},
+		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, EnableDatagrams: true,
+			MaxStreamReceiveWindow: 16 << 20, MaxConnectionReceiveWindow: uint64(serverWindows.conn)}, // the first ones are the usual
 		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
 			v := s.welcome(q.RemoteAddr().String(), func() error { return q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
 			state := q.ConnectionState().TLS
@@ -116,6 +115,9 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q, _ := r.Context().Value(quicKey{}).(*quic.Conn)
+	if q != nil && !v.trusted.Swap(true) {
+		q.Trust(uint64(serverWindows.stream), uint64(serverWindows.conn), s.cfg.Tuning.Streams)
+	}
 	p := &h3Pipe{quic: q}
 	var once sync.Once
 	defer p.cancel()

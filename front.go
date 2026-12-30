@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2/hpack"
@@ -34,10 +35,12 @@ type front struct {
 	settings [][]byte // of the client
 	window   int64    // that the client has given to the connection
 
+	// Reading must never wait for writing: the usual server would answer in another order.
 	mu       sync.Mutex
 	owed     int           // answers to settings and pings that the usual server has not sent yet
 	settled  chan struct{} // closed when there are none
-	taken    bool
+	writing  sync.Mutex    // for taken and outgoing
+	taken    atomic.Bool
 	outgoing h2Scanner
 }
 
@@ -54,7 +57,7 @@ func (f *front) HandshakeContext(ctx context.Context) error {
 
 func (f *front) Read(p []byte) (int, error) {
 	for f.pass == 0 {
-		if f.taken { // only the reader sets it
+		if f.taken.Load() { // only the reader sets it
 			return 0, io.EOF
 		}
 		if f.mine { // the usual server has read all that came before
@@ -124,6 +127,10 @@ func (f *front) look() {
 			f.mine = true
 			return
 		case kind == h2Settings && flags&h2End == 0:
+			if len(f.settings) == 4 { // nobody changes his mind that often
+				stranger()
+				return
+			}
 			f.settings = append(f.settings, append([]byte(nil), p...))
 			f.owe()
 		case kind == h2Ping && flags&h2End == 0: // the connection was opened long before its first request
@@ -176,20 +183,22 @@ func (f *front) take() {
 		case <-time.After(5 * time.Second): // the client does not read
 		}
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.taken = true
+	f.writing.Lock()
+	defer f.writing.Unlock()
+	f.taken.Store(true)
 }
 
 // Write is called by the server.
 func (f *front) Write(p []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.taken {
+	f.writing.Lock()
+	defer f.writing.Unlock()
+	if f.taken.Load() {
 		return len(p), nil
 	}
 	n, err := f.Conn.Write(p)
 	f.outgoing.scan(p[:n], func(kind, flags byte) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if (kind == h2Settings || kind == h2Ping) && flags&h2End != 0 && f.owed > 0 {
 			if f.owed--; f.owed == 0 {
 				close(f.settled)
@@ -202,10 +211,7 @@ func (f *front) Write(p []byte) (int, error) {
 
 // Close is called by the server when it is done.
 func (f *front) Close() error {
-	f.mu.Lock()
-	taken := f.taken
-	f.mu.Unlock()
-	if taken {
+	if f.taken.Load() {
 		return nil
 	}
 	return f.Conn.Close()
@@ -257,6 +263,10 @@ func (s *Server) serveOurs(f *front) {
 	}
 	h.send += f.window
 	h.most = s.cfg.Tuning.Streams
+	if err := h.write(h.widen(usualWindow)); err != nil {
+		h.fail(err)
+		return
+	}
 	h.accept = func(st *h2Stream, fields []hpack.HeaderField) { go s.request(v, st, fields) }
 	stop := h.closeWhenIdle(s.cfg.Tuning.Idle)
 	defer stop()

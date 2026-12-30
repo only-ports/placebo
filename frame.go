@@ -135,6 +135,17 @@ func (f *frameWriter) finish() error {
 	return to.CloseWrite()
 }
 
+// abandon ends what the old stream still carries.
+func (f *frameWriter) abandon() {
+	f.mu.Lock()
+	f.finished = true
+	t := f.tail
+	f.mu.Unlock()
+	if t != nil {
+		t.end()
+	}
+}
+
 // drain waits until the old stream has carried its part after a change.
 func (f *frameWriter) drain() {
 	f.busy.Lock()

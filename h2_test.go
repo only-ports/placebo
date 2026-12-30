@@ -193,3 +193,71 @@ func TestH2TooManyStreams(t *testing.T) {
 		t.Error("there is room again:", err)
 	}
 }
+
+// What a stream has not delivered before it was cancelled must not look like its end.
+func TestH2CancelIsNoEnd(t *testing.T) {
+	client := pairH2(t, func(s *h2Stream) {
+		_ = s.respond([]hpack.HeaderField{{Name: ":status", Value: "200"}}, false)
+		f := newFlow(s)
+		_, _ = f.out.Write(make([]byte, 100<<10))
+		_ = f.CloseWrite()
+	})
+	s, err := client.open([]hpack.HeaderField{{Name: ":method", Value: "POST"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for over := false; !over; time.Sleep(time.Millisecond) {
+		client.mu.Lock()
+		over = s.ended
+		client.mu.Unlock()
+	}
+	s.cancel()
+	if n, err := newFlow(s).in.WriteTo(io.Discard); err == nil {
+		t.Errorf("a clean end after %d bytes", n)
+	}
+}
+
+// Whoever asks without reading the answers, or sends more than he may, is thrown out.
+func TestH2Limits(t *testing.T) {
+	for name, send := range map[string]func(net.Conn) error{
+		"pings": func(c net.Conn) error {
+			b := bytes.Repeat(appendH2Frame(nil, h2Ping, 0, 0, make([]byte, 8)), 1000)
+			for {
+				if _, err := c.Write(b); err != nil {
+					return err
+				}
+			}
+		},
+		"data": func(c net.Conn) error {
+			var block bytes.Buffer
+			_ = hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":method", Value: "POST"})
+			if _, err := c.Write(appendH2Frame(nil, h2Headers, h2EndHeaders, 1, block.Bytes())); err != nil {
+				return err
+			}
+			b := appendH2Frame(nil, h2Data, 0, 1, make([]byte, 16<<10))
+			for {
+				if _, err := c.Write(b); err != nil {
+					return err
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := tcpPair(t)
+			server := newH2Conn(b, &batchConn{Conn: b}, false, serverWindows)
+			server.accept = func(*h2Stream, []hpack.HeaderField) {}
+			go server.run(nil)
+			t.Cleanup(func() { server.Close() })
+			gone := make(chan error, 1)
+			go func() { gone <- send(a) }()
+			select {
+			case <-gone:
+			case <-time.After(10 * time.Second):
+				t.Error("still there")
+			}
+		})
+	}
+}

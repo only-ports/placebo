@@ -60,3 +60,52 @@ func TestOverlap(t *testing.T) {
 		}
 	}
 }
+
+// A flow that is closed in the middle of a change leaves nothing behind.
+func TestOverlapEnds(t *testing.T) {
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	defer r2.Close()
+	line := new(int)
+	first := &ioPipe{r1, w1, func() { r1.Close() }}
+	f := newFlow(cancelled{first})
+	f.out.total, f.out.overlap = overlapFrom, overlap{1 << 20, line}
+	f.out.move <- &ioPipe{r2, w2, func() {}}
+	go func() { _, _ = io.Copy(io.Discard, r1) }()
+	if _, err := f.out.Write(make([]byte, 1000)); err != nil { // much less than what the old one waits for
+		t.Fatal(err)
+	}
+	if _, busy := overlapping.Load(line); !busy {
+		t.Fatal("no overlap")
+	}
+	f.Close()
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		if _, busy := overlapping.Load(line); !busy {
+			return
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatal("it goes on")
+		}
+	}
+}
+
+type cancelled struct{ *ioPipe }
+
+func (p cancelled) cancel() { p.stop() }
+
+// Tiny pieces must not take a whole buffer each.
+func TestOverlapJoinsPieces(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	q := newTail(&ioPipe{r, w, func() {}}, overlap{}, nil)
+	for range 1000 {
+		if err := q.put(make([]byte, headroom+10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.queue) > 2 {
+		t.Errorf("%d buffers for 10 KB", len(q.queue))
+	}
+}

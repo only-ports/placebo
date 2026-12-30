@@ -97,6 +97,9 @@ func newTail(to sender, o overlap, after func()) *tail {
 
 // put takes a copy of b[headroom:].
 func (t *tail) put(b []byte) error {
+	if t.join(b[headroom:]) {
+		return nil
+	}
 	c := sendBuffers.Get().(*[]byte)
 	n := copy((*c)[headroom:], b[headroom:])
 	t.mu.Lock()
@@ -108,6 +111,21 @@ func (t *tail) put(b []byte) error {
 	t.queue = append(t.queue, tailPiece{c, n})
 	t.more.Signal()
 	return nil
+}
+
+// join adds small data to the last piece if that still waits and has room.
+func (t *tail) join(data []byte) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.queue) == 0 || t.err != nil {
+		return false
+	}
+	last := &t.queue[len(t.queue)-1]
+	if room := (*last.b)[headroom+last.n:]; len(room) >= len(data) {
+		last.n += copy(room, data)
+		return true
+	}
+	return false
 }
 
 func (t *tail) next() (tailPiece, bool) {

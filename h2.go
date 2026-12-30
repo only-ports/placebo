@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2/hpack"
@@ -72,6 +73,8 @@ type h2Conn struct {
 	batch   *batchConn
 	client  bool
 	windows h2Windows
+	replies atomic.Int32                         // on their way
+	held    int64                                // bytes that have come and nobody has taken yet; guarded by mu
 	accept  func(*h2Stream, []hpack.HeaderField) // of a server
 	most    int                                  // streams that the client may have open, 0 means any number
 	pace    *governor                            // may be nil
@@ -168,6 +171,15 @@ func (h *h2Conn) hello() []byte {
 	return appendH2Frame(b, h2WindowUpdate, 0, 0, binary.BigEndian.AppendUint32(nil, uint32(h.windows.conn-h2Window)))
 }
 
+// usualWindow is what the usual server lets a whole connection send at first.
+const usualWindow = 1 << 20
+
+// widen tells the client that it may send more than the usual server has allowed.
+func (h *h2Conn) widen(from int64) []byte {
+	b := appendH2Frame(nil, h2Settings, 0, 0, binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint16(nil, h2SetWindow), uint32(h.windows.stream)))
+	return appendH2Frame(b, h2WindowUpdate, 0, 0, binary.BigEndian.AppendUint32(nil, uint32(h.windows.conn-from)))
+}
+
 // write sends whole frames.
 func (h *h2Conn) write(b []byte) error {
 	h.gate.lock(true)
@@ -179,6 +191,21 @@ func (h *h2Conn) write(b []byte) error {
 func (h *h2Conn) control(kind, flags byte, id uint32, payload []byte) error {
 	return h.write(appendH2Frame(nil, kind, flags, id, payload))
 }
+
+// reply answers in the background: reading must not wait for writing. Who asks for more and
+// more without reading the answers has to go.
+func (h *h2Conn) reply(send func() error) error {
+	if h.replies.Add(1) > mostReplies {
+		return h2Error("too many questions at once")
+	}
+	go func() {
+		_ = send()
+		h.replies.Add(-1)
+	}()
+	return nil
+}
+
+const mostReplies = 1000
 
 func (h *h2Conn) broken(err error) error {
 	if err != nil {
@@ -426,6 +453,7 @@ func (s *h2Stream) CloseWrite() error {
 		return err
 	}
 	s.closed = true
+	s.room.Broadcast()
 	h.forget(s)
 	h.mu.Unlock()
 	return h.control(h2Data, h2End, s.id, nil)
@@ -456,6 +484,9 @@ func (s *h2Stream) cancel() {
 		p.release()
 	}
 	s.pieces = nil
+	if left > 0 {
+		s.ended = false // the data is not complete any more
+	}
 	broken := h.err != nil
 	h.mu.Unlock()
 	h.read(nil, left)
@@ -514,6 +545,7 @@ func (h *h2Conn) read(s *h2Stream, n int) {
 	now := time.Now()
 	h.mu.Lock()
 	h.unsaid += int64(n)
+	h.held -= int64(n)
 	if h.unsaid >= h.windows.reportConn || now.Sub(h.said) > updateAfter {
 		conn, h.unsaid, h.said = h.unsaid, 0, now
 	}
@@ -747,15 +779,14 @@ func (r *h2Reader) control(kind, flags byte, id uint32, p []byte) error {
 		if err := h.gotSettings(p); err != nil {
 			return err
 		}
-		go func() { _ = h.control(h2Settings, h2End, 0, nil) }()
+		return h.reply(func() error { return h.control(h2Settings, h2End, 0, nil) })
 	case h2Ping:
 		if len(p) != 8 {
 			return h2Error("a ping has a wrong length")
 		}
 		if flags&h2End == 0 {
 			back := bytes.Clone(p)
-			go func() { _ = h.control(h2Ping, h2End, 0, back) }() // reading must not wait for writing
-			return nil
+			return h.reply(func() error { return h.control(h2Ping, h2End, 0, back) })
 		}
 		h.mu.Lock()
 		if c := h.pings[[8]byte(p)]; c != nil {
@@ -873,8 +904,7 @@ func (h *h2Conn) gotHeaders(id uint32, flags byte, block []byte) error {
 	h.next = id + 1
 	if h.going || h.most > 0 && len(h.streams) >= h.most {
 		h.mu.Unlock()
-		go func() { _ = h.control(h2Reset, 0, id, binary.BigEndian.AppendUint32(nil, h2Refused)) }()
-		return nil
+		return h.reply(func() error { return h.control(h2Reset, 0, id, binary.BigEndian.AppendUint32(nil, h2Refused)) })
 	}
 	s = h.stream(id)
 	s.ended = ends
@@ -887,11 +917,17 @@ func (h *h2Conn) gotHeaders(id uint32, flags byte, block []byte) error {
 // windows too.
 func (h *h2Conn) deliver(s *h2Stream, c *chunk, b []byte, idle int, ends bool) {
 	lost := idle
+	h.mu.Lock()
+	if h.held += int64(idle + len(b)); h.held > h.windows.conn {
+		h.mu.Unlock()
+		h.fail(h2Error("more data than the window allows"))
+		return
+	}
 	if s == nil {
+		h.mu.Unlock()
 		h.read(nil, lost+len(b))
 		return
 	}
-	h.mu.Lock()
 	switch {
 	case s.err != nil || s.ended || s.left:
 		lost += len(b)

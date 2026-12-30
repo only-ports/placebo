@@ -112,12 +112,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 20 * time.Second, IdleTimeout: tuning.Idle,
 		ErrorLog: log.New(io.Discard, "", 0), TLSConfig: s.tls, // it only looks for h2 there
-		HTTP2: &http.HTTP2Config{MaxConcurrentStreams: tuning.Streams,
-			MaxReceiveBufferPerStream: int(serverWindows.stream), MaxReceiveBufferPerConnection: int(serverWindows.conn)}}
+		HTTP2: &http.HTTP2Config{MaxConcurrentStreams: tuning.Streams}} // strangers see everything else as usual
 	return s, nil
 }
 
-// serverWindows are for what clients send up.
+// serverWindows are for what clients send up. They hear of them once they have shown a key.
 var serverWindows = h2Windows{stream: 6 << 20, conn: 24 << 20, report: 1 << 20, reportConn: 4 << 20}
 
 func emptySite(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +199,7 @@ type visitor struct {
 	once    sync.Once // for binding
 	binding []byte
 	state   tls.ConnectionState
+	trusted atomic.Bool // a connection of HTTP/3 that may send more than a stranger
 
 	// Guarded by Server.mu.
 	known bool

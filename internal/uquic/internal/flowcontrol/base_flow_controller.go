@@ -70,6 +70,13 @@ func (c *baseFlowController) addBytesRead(n protocol.ByteCount) {
 	c.bytesRead += n
 }
 
+// Widen makes the next window update much larger.
+func (c *baseFlowController) Widen(size protocol.ByteCount) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.receiveWindowSize = max(c.receiveWindowSize, min(size, c.maxReceiveWindowSize))
+}
+
 func (c *baseFlowController) hasWindowUpdate() bool {
 	bytesRemaining := c.receiveWindow - c.bytesRead
 	// update the window when more than the threshold was consumed

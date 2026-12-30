@@ -213,7 +213,7 @@ func (p *pool) forget(c *carrier) {
 		p.doneOut.Add(c.watch.out.Load())
 	}
 	c.settled()
-	c.close()
+	go c.close() // a frozen one takes its time
 }
 
 func (c *carrier) close() { _ = c.hangUp() }
@@ -798,6 +798,9 @@ func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, 
 			doubted = c
 			continue
 		}
+		if c.quic() && len(c.streams) >= mostInQUIC {
+			continue
+		}
 		if c.way.canOpen() && (best == nil || best.bulk && !c.bulk || best.bulk == c.bulk && c.big < best.big) {
 			best = c
 		}
@@ -808,11 +811,26 @@ func (p *pool) pick(m *meter, waited time.Duration) (*carrier, <-chan struct{}, 
 		}
 		return nil, nil, 0
 	}
-	if best.bulk { // it does for now
+	if best.bulk && p.byTCP() < p.cfg.Connections { // it does for now
 		p.extra(false)
 	}
 	best.streams[m] = true
 	return best, nil, 0
+}
+
+// mostInQUIC is how many streams go into one connection of HTTP/3, which does not tell
+// how many a server takes.
+const mostInQUIC = 200
+
+// byTCP counts the connections by TCP that can be used; p.mu is held.
+func (p *pool) byTCP() int {
+	n := 0
+	for _, c := range p.carriers {
+		if !c.quic() && c.doubt == nil && c.way.canOpen() {
+			n++
+		}
+	}
+	return n
 }
 
 // wideLine is how much on the way at once is too much for one TCP connection: with the

@@ -199,7 +199,10 @@ type Conn struct {
 	versionNegotiated   bool
 	receivedFirstPacket bool
 
-	blocked blockMode
+	blocked  blockMode
+	urgentAt monotime.Time // when sendUrgent has sent something
+
+	streamWindow atomic.Int64 // for new streams, see Trust
 
 	// the minimum of the max_idle_timeout values advertised by both endpoints
 	idleTimeout  time.Duration
@@ -2483,6 +2486,9 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 		// There will only be a new ACK after receiving new packets.
 		// SendAck is only returned when we're congestion limited, so we don't need to set the pacing timer.
 		c.blocked = blockModeCongestionLimited
+		if sent, err := c.sendUrgent(now); sent || err != nil {
+			return err
+		}
 		return c.maybeSendAckOnlyPacket(now)
 	case ackhandler.SendPTOInitial, ackhandler.SendPTOHandshake, ackhandler.SendPTOAppData:
 		if err := c.sendProbePacket(sendMode, now); err != nil {
@@ -2496,6 +2502,30 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 	default:
 		return fmt.Errorf("BUG: invalid send mode %d", sendMode)
 	}
+}
+
+// urgentPause is between packets that are sent although the window is full.
+const urgentPause = 5 * time.Millisecond
+
+// sendUrgent sends a datagram that waits although the window is full: a call must not stop
+// because of a transfer next to it. That is little compared with the window, and it counts.
+func (c *Conn) sendUrgent(now monotime.Time) (bool, error) {
+	if !c.handshakeConfirmed || c.datagramQueue == nil || c.datagramQueue.Peek() == nil ||
+		!c.urgentAt.IsZero() && now.Sub(c.urgentAt) < urgentPause || c.sendQueue.WouldBlock() {
+		return false, nil
+	}
+	c.urgentAt = now
+	buf := getPacketBuffer()
+	ecn := c.sentPacketHandler.ECNMode(true)
+	if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+		buf.Release()
+		if err == errNothingToPack {
+			return false, nil
+		}
+		return false, err
+	}
+	c.sendQueue.Send(buf, 0, ecn)
+	return true, nil
 }
 
 func (c *Conn) sendPackets(now monotime.Time) error {
@@ -2953,7 +2983,7 @@ func (c *Conn) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowCon
 			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiLocal
 		}
 	}
-	return flowcontrol.NewStreamFlowController(
+	fc := flowcontrol.NewStreamFlowController(
 		id,
 		c.connFlowController,
 		protocol.ByteCount(c.config.InitialStreamReceiveWindow),
@@ -2962,6 +2992,33 @@ func (c *Conn) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowCon
 		c.rttStats,
 		c.logger,
 	)
+	if size := c.streamWindow.Load(); size > 0 {
+		widen(fc, uint64(size))
+	}
+	return fc
+}
+
+// PeerParameters tells which limits the peer has set in its transport parameters.
+func (c *Conn) PeerParameters() string {
+	p := c.peerParams
+	return fmt.Sprintf("data %d, stream %d %d %d, streams %d %d, idle %v, ack %d %v, udp %d, datagrams %d, ids %d, migration %v, reset %v",
+		p.InitialMaxData, p.InitialMaxStreamDataBidiLocal, p.InitialMaxStreamDataBidiRemote, p.InitialMaxStreamDataUni, p.MaxBidiStreamNum, p.MaxUniStreamNum,
+		p.MaxIdleTimeout, p.AckDelayExponent, p.MaxAckDelay, p.MaxUDPPayloadSize, p.MaxDatagramFrameSize, p.ActiveConnectionIDLimit, p.DisableActiveMigration, p.EnableResetStreamAt)
+}
+
+func widen(fc any, size uint64) {
+	if w, ok := fc.(interface{ Widen(protocol.ByteCount) }); ok {
+		w.Widen(protocol.ByteCount(size))
+	}
+}
+
+// Trust lets the peer send more at once and open more streams than the transport
+// parameters have said, which everybody sees.
+func (c *Conn) Trust(stream, conn uint64, streams int) {
+	c.streamWindow.Store(int64(stream))
+	widen(c.connFlowController, conn)
+	c.streamsMap.incomingBidiStreams.Allow(uint64(streams))
+	c.scheduleSending()
 }
 
 // scheduleSending signals that we have data for sending
