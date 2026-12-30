@@ -211,6 +211,28 @@ func TestQUICBlocked(t *testing.T) {
 	}
 }
 
+// One lost packet lets TCP win the race, which must not decide about the whole session.
+func TestQUICComesLate(t *testing.T) {
+	w, r := quicWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.HurryQUIC = 50 * time.Millisecond })
+	r.frozen.Store(true)
+	echo := echoServer(t)
+	if err := w.roundTrip(t, echo, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if q, tcp := w.ways(); q != 0 || tcp != 1 {
+		t.Fatalf("%d connections by HTTP/3, %d by HTTP/2", q, tcp)
+	}
+	r.frozen.Store(false)
+	w.wait(t, "HTTP/3", func() bool { q, _ := w.ways(); return q == 1 })
+	before := r.seen.Load()
+	if err := w.roundTrip(t, echo, 100<<10); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.seen.Load() - before; n < 50 {
+		t.Errorf("only %d packets by HTTP/3", n)
+	}
+}
+
 func TestQUICFreezes(t *testing.T) {
 	w, r := quicWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.HurryQUIC = 50 * time.Millisecond })
 	echo := echoServer(t)

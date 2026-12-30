@@ -210,6 +210,8 @@ outside, without any key. The numbers are from connections of Chrome 159 to a te
 - **The server.** Strangers can open a connection and read everything the server says first: the settings and windows of HTTP/2,
   the transport parameters of QUIC, and the order of all that. It should be what the usual server says that it pretends to be.
   If clients need larger windows, the server tells them after the first request with a valid signature.
+- **HTTP/3 and HTTP/2.** A browser that has waited for HTTP/3 for a third of a second starts HTTP/2 next to it, uses what comes
+  first, and changes to HTTP/3 when that comes later. If it does not come at all, it stays away from it for some minutes.
 - **Connections.** Two at once to a server at most, and one by HTTP/3 next to them. Some networks stop a client that opens a
   fourth one by TCP within a minute.
 

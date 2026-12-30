@@ -483,11 +483,18 @@ func (p *pool) connect(bulk bool) error {
 		addr := left[0]
 		left, running = left[1:], append(running, addr)
 		go func() {
-			c, err := p.open(ctx, addr, bulk)
+			life := ctx
+			if strings.HasPrefix(addr, quicPrefix) {
+				life = network // it goes on when TCP is faster
+			}
+			c, err := p.open(life, addr, bulk)
 			select {
 			case done <- attempt{addr, c, err}:
 			case <-ctx.Done(): // another one was faster or nobody waits
-				if err == nil {
+				switch {
+				case life == network:
+					p.late(network, addr, c, err)
+				case err == nil:
 					c.close()
 				}
 			}
@@ -543,6 +550,26 @@ func (p *pool) connect(bulk bool) error {
 			start()
 		}
 	}
+}
+
+// late takes a connection of HTTP/3 that has lost the race against TCP. One lost packet is
+// enough for that, and on such a line HTTP/3 is worth the most. Browsers do the same.
+func (p *pool) late(network context.Context, addr string, c *carrier, err error) {
+	if err != nil {
+		return // it is avoided already
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if network.Err() != nil || slices.ContainsFunc(p.carriers, (*carrier).quic) {
+		go c.close()
+		return
+	}
+	delete(p.avoid, addr)
+	for _, other := range p.carriers {
+		other.bulk = true // from now on it is for big transfers
+	}
+	p.carriers = append(p.carriers, c)
+	go p.look(c)
 }
 
 // noServer explains why no address has worked. A wrong certificate is worth telling
