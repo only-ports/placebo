@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,7 +75,15 @@ func visit(t *testing.T, address string, parts ...[]byte) string {
 		}
 	}
 	// Some things are a matter of chance in every server of Go: how many settings one
-	// acknowledgement stands for, and whether the greeting still goes out before the end.
+	// acknowledgement stands for, whether it comes before the window of the greeting, which
+	// has a test of its own, and whether the greeting still goes out before the end.
+	for i := 2; i < len(got) && strings.HasPrefix(got[i-1], "4/1/"); i++ {
+		if strings.HasPrefix(got[i], "8/0/") {
+			window := got[i]
+			got = slices.Insert(slices.Delete(got, i, i+1), 1, window)
+			break
+		}
+	}
 	got = slices.CompactFunc(got, func(a, b string) bool { return a == b && strings.HasPrefix(a, "4/1/") })
 	if len(got) == 2 && got[1] == "end" {
 		got = got[1:]
@@ -132,15 +141,63 @@ func TestStrangerSeesUsualServer(t *testing.T) {
 			}
 		})
 	}
-	t.Run("in any order", func(t *testing.T) {
-		seen := map[string]int{}
-		for range 40 {
-			seen[visit(t, ours, hello)]++
+}
+
+// The usual server answers to the settings before or after it has given a window, as it
+// happens. One order can be as rare as one in some hundred, but ours must have both too.
+func TestStrangerSeesAnyOrder(t *testing.T) {
+	w := newWorld(t, nil)
+	hello := appendH2Frame([]byte(h2Preface), h2Settings, 0, 0, nil)
+	orders := func(address string) int {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		seen := map[string]bool{}
+		for range 16 {
+			wg.Go(func() {
+				for range 200 {
+					o := firstWords(t, address, hello)
+					mu.Lock()
+					seen[o] = true
+					enough := len(seen) > 1
+					mu.Unlock()
+					if enough || t.Failed() {
+						return
+					}
+				}
+			})
 		}
-		if len(seen) < 2 {
-			t.Error("it is always the same, the usual server is not so")
+		wg.Wait()
+		return len(seen)
+	}
+	if orders(usual(t, w)) < 2 {
+		t.Skip("the usual server has only one order here")
+	}
+	if orders(w.paths[0].ln.Addr().String()) < 2 {
+		t.Error("it is always the same, the usual server is not so")
+	}
+}
+
+// firstWords returns the kinds and flags of the first three frames.
+func firstWords(t *testing.T, address string, hello []byte) string {
+	c, err := tls.Dial("tcp", address, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "site.test"})
+	if err != nil {
+		t.Error(err)
+		return ""
+	}
+	defer c.Close()
+	_, _ = c.Write(hello)
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var got []byte
+	for range 3 {
+		head := make([]byte, h2Head)
+		if _, err := io.ReadFull(c, head); err != nil {
+			t.Error(err)
+			return ""
 		}
-	})
+		_, _ = io.CopyN(io.Discard, c, int64(head[0])<<16|int64(head[1])<<8|int64(head[2]))
+		got = append(got, head[3], head[4])
+	}
+	return string(got)
 }
 
 // In HTTP/3 the first thing a stranger learns are the transport parameters.
