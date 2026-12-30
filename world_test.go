@@ -7,7 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
-	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -138,13 +138,21 @@ func (w *world) roundTrip(t *testing.T, target string, size int) error {
 	defer c.Close()
 	data := make([]byte, size)
 	_, _ = rand.Read(data)
-	go func() { _, _ = c.Write(data); _ = c.(*conn).CloseWrite() }()
+	written := make(chan string, 1)
+	go func() {
+		n, err := c.Write(data)
+		written <- fmt.Sprintf("%d bytes written, %v, then %v", n, err, c.(*conn).CloseWrite())
+	}()
 	got, err := io.ReadAll(c)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(got, data) {
-		return errors.New("data differs")
+		same := 0
+		for same < min(len(got), len(data)) && got[same] == data[same] {
+			same++
+		}
+		return fmt.Errorf("%d bytes came back of %d, the first %d are right; %s", len(got), len(data), same, <-written)
 	}
 	return nil
 }

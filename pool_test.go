@@ -486,7 +486,7 @@ func (w *world) download(t *testing.T, target string) *stream {
 func (w *world) wait(t *testing.T, what string, ready func() bool) {
 	t.Helper()
 	for start := time.Now(); !ready(); time.Sleep(5 * time.Millisecond) {
-		if time.Since(start) > 20*time.Second {
+		if time.Since(start) > 5*time.Second {
 			t.Fatal("waited too long for", what)
 		}
 	}
@@ -584,10 +584,12 @@ func TestBigTransfersMove(t *testing.T) {
 	})
 	t.Run("and those that are there already", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) {
-			tm.Heavy, tm.Ping = 100<<10, 15*time.Second // the answer has to pass the downloads
+			tm.Heavy, tm.Ping = 100<<10, 5*time.Second // the answer has to pass the downloads
 		})
 		w.pool.wide = false
-		for range 3 {
+		w.download(t, endless(t))
+		w.settles(t, "", "*B")
+		for range 2 { // they begin in the other one and come here
 			w.download(t, endless(t))
 		}
 		w.settles(t, "", "*BBB")
@@ -669,4 +671,103 @@ func TestLateStreamsLeaveToo(t *testing.T) {
 		w.talk(t, echoUDP(t, 'a'))
 	}
 	w.wait(t, "the calls to leave", func() bool { return slices.Contains(w.pool.kinds(), "*B") })
+}
+
+// A stream that was small when it left a big transfer may get big itself. It can not move
+// again, but the pool has to know what it is.
+func TestSmallStreamGetsBigLater(t *testing.T) {
+	w := newWorld(t, nil)
+	first := w.download(t, endless(t))
+	w.settles(t, "", "*B")
+	ln, more := listen(t), make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write(make([]byte, 1000))
+		<-more
+		for {
+			if _, err := c.Write(make([]byte, 32<<10)); err != nil {
+				return
+			}
+		}
+	}()
+	w.pool.mu.Lock()
+	var other *carrier
+	for _, c := range w.pool.carriers {
+		if !c.bulk {
+			other = c
+		}
+	}
+	other.suspect() // so the next one begins next to the big transfer
+	w.pool.mu.Unlock()
+	s, err := w.dial(t.Context(), ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	go func() { _, _ = s.in.WriteTo(io.Discard) }()
+	w.pool.mu.Lock()
+	other.settled()
+	w.pool.mu.Unlock()
+	go w.pool.evacuate(s.carrier)
+	w.wait(t, "it to leave", s.moved.Load)
+	close(more)
+	w.wait(t, "it to count", func() bool {
+		w.pool.mu.Lock()
+		defer w.pool.mu.Unlock()
+		return s.meter.big && s.meter.at == other && other.big == 1 && other.streams[s.meter]
+	})
+	first.Close()
+	s.Close()
+	w.wait(t, "nothing to be left", func() bool {
+		w.pool.mu.Lock()
+		defer w.pool.mu.Unlock()
+		for _, c := range w.pool.carriers {
+			if c.big != 0 || len(c.streams) != 0 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// Whatever happens to a stream at once, it has a place exactly where it lives.
+func TestStreamsKeepTheirPlaces(t *testing.T) {
+	w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) { tm.Heavy = 64 << 10 })
+	target := endless(t)
+	var all []*stream
+	for range 12 {
+		s, err := w.dial(t.Context(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		go func() { _, _ = s.in.WriteTo(io.Discard) }()
+		all = append(all, s)
+		w.pool.mu.Lock()
+		carriers := slices.Clone(w.pool.carriers)
+		w.pool.mu.Unlock()
+		for _, c := range carriers {
+			go w.pool.evacuate(c)
+		}
+	}
+	w.wait(t, "all to find their places", func() bool {
+		w.pool.mu.Lock()
+		defer w.pool.mu.Unlock()
+		for _, s := range all {
+			at := s.carrier
+			if s.moved.Load() {
+				s.mu.Lock()
+				at = s.other
+				s.mu.Unlock()
+			}
+			if !at.streams[s.meter] || !s.meter.big || s.meter.at != at {
+				return false
+			}
+		}
+		return true
+	})
 }

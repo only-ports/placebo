@@ -942,6 +942,27 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 	}
 }
 
+// stays counts a transfer that has got big in a connection that it can not leave any more.
+// If that was for the small ones, they get the other one, as long as nothing big is there.
+func (p *pool) stays(c *carrier, m *meter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m.big || !c.streams[m] {
+		return
+	}
+	m.big, m.at = true, c
+	c.big++
+	if c.bulk || c.quic() {
+		return
+	}
+	for _, other := range p.carriers {
+		if other != c && !other.quic() && other.bulk && other.big == 0 {
+			other.bulk, c.bulk = false, true
+			return
+		}
+	}
+}
+
 // spread finds another connection for a big transfer that has company in its own, if the
 // line turns out to be too wide for one; p.mu is held. It returns nil if there is none, or
 // the transfer has moved already.
@@ -990,16 +1011,20 @@ func (p *pool) evacuate(from *carrier) {
 	if from.big == 0 {
 		return // it is over already
 	}
-	i := slices.IndexFunc(p.carriers, func(c *carrier) bool { return !c.bulk && c.doubt == nil && c.way.canOpen() })
+	i := slices.IndexFunc(p.carriers, func(c *carrier) bool { return c != from && !c.bulk && c.doubt == nil && c.way.canOpen() })
 	if i < 0 {
 		return
 	}
 	to, n := p.carriers[i], 0
 	for m := range from.streams {
-		if s := m.stream; s != nil && !m.big && !m.grows(p.t) && n < mostEvacuated {
+		s := m.stream
+		if s == nil || m.big || m.grows(p.t) || n >= mostEvacuated {
+			continue
+		}
+		if s.moving.CompareAndSwap(false, true) { // before it gets a place there: it may have one already
 			n++
 			to.streams[m] = true
-			go s.leave(to)
+			go s.goTo(to)
 		}
 	}
 }

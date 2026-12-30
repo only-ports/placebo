@@ -259,6 +259,8 @@ type stream struct {
 	local   net.Addr
 	ending  sync.Once
 	moving  atomic.Bool
+	moved   atomic.Bool // that works once
+	counted atomic.Bool // as a big transfer where it has moved to
 
 	mu    sync.Mutex
 	other *carrier // that it goes on in
@@ -292,16 +294,9 @@ func (s *stream) goTo(c *carrier) {
 		if !s.mayMove() { // the server did not want it, which may change
 			time.AfterFunc(4*settles, func() { s.moving.Store(false) })
 		}
-	}
-}
-
-// leave makes room for a big transfer.
-func (s *stream) leave(to *carrier) {
-	if !s.moving.CompareAndSwap(false, true) {
-		s.client.pool.release(to, s.meter)
 		return
 	}
-	s.goTo(to)
+	s.moved.Store(true)
 }
 
 // received is called for everything that comes. Whether it is better to move is known to
@@ -343,6 +338,11 @@ const startsWorth = 10
 func (s *stream) move() {
 	if s.moving.CompareAndSwap(false, true) {
 		go s.goOn()
+	} else if s.moved.Load() && s.counted.CompareAndSwap(false, true) { // it was small when it moved
+		s.mu.Lock()
+		c := s.other
+		s.mu.Unlock()
+		s.client.pool.stays(c, s.meter)
 	}
 }
 

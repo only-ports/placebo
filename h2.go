@@ -879,7 +879,7 @@ func (h *h2Conn) gotHeaders(id uint32, flags byte, block []byte) error {
 		if !s.answer {
 			s.headers, s.answer = fields, true
 		}
-		if ends {
+		if ends && s.err == nil {
 			s.ended = true
 			h.forget(s)
 		}
@@ -887,7 +887,7 @@ func (h *h2Conn) gotHeaders(id uint32, flags byte, block []byte) error {
 		return nil
 	}
 	if s != nil { // the end of a request with trailers
-		s.ended = s.ended || ends
+		s.ended = s.ended || ends && s.err == nil
 		h.forget(s)
 		s.ready.Broadcast()
 		h.mu.Unlock()
@@ -934,7 +934,7 @@ func (h *h2Conn) deliver(s *h2Stream, c *chunk, b []byte, idle int, ends bool) {
 	case len(b) > 0:
 		s.pieces = append(s.pieces, c.piece(b))
 	}
-	if ends {
+	if ends && s.err == nil { // or data was dropped, and the end would look clean
 		s.ended = true
 		h.forget(s)
 	}

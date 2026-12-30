@@ -261,3 +261,17 @@ func TestH2Limits(t *testing.T) {
 		})
 	}
 }
+
+// What comes after a break is dropped, so its end must not look like the end of the data.
+func TestH2EndAfterBreak(t *testing.T) {
+	h := newFed(nil, true)
+	h.mu.Lock()
+	s := h.stream(1)
+	h.mu.Unlock()
+	h.fail(io.ErrUnexpectedEOF)
+	c := newChunk()
+	h.deliver(s, c, c.b[:100], 0, true)
+	if _, err := s.take(nil); err == nil || err == io.EOF {
+		t.Errorf("a clean end: %v", err)
+	}
+}
