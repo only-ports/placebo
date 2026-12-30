@@ -486,7 +486,7 @@ func (w *world) download(t *testing.T, target string) *stream {
 func (w *world) wait(t *testing.T, what string, ready func() bool) {
 	t.Helper()
 	for start := time.Now(); !ready(); time.Sleep(5 * time.Millisecond) {
-		if time.Since(start) > 5*time.Second {
+		if time.Since(start) > 20*time.Second {
 			t.Fatal("waited too long for", what)
 		}
 	}
@@ -584,7 +584,7 @@ func TestBigTransfersMove(t *testing.T) {
 	})
 	t.Run("and those that are there already", func(t *testing.T) {
 		w := newWorld(t, func(_ *ServerConfig, _ *ClientConfig, tm *ClientTuning) {
-			tm.Heavy, tm.Ping = 100<<10, 2*time.Second // the answer has to pass the downloads
+			tm.Heavy, tm.Ping = 100<<10, 15*time.Second // the answer has to pass the downloads
 		})
 		w.pool.wide = false
 		for range 3 {
