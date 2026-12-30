@@ -199,8 +199,7 @@ type Conn struct {
 	versionNegotiated   bool
 	receivedFirstPacket bool
 
-	blocked  blockMode
-	urgentAt monotime.Time // when sendUrgent has sent something
+	blocked blockMode
 
 	streamWindow atomic.Int64 // for new streams, see Trust
 
@@ -2486,9 +2485,6 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 		// There will only be a new ACK after receiving new packets.
 		// SendAck is only returned when we're congestion limited, so we don't need to set the pacing timer.
 		c.blocked = blockModeCongestionLimited
-		if sent, err := c.sendUrgent(now); sent || err != nil {
-			return err
-		}
 		return c.maybeSendAckOnlyPacket(now)
 	case ackhandler.SendPTOInitial, ackhandler.SendPTOHandshake, ackhandler.SendPTOAppData:
 		if err := c.sendProbePacket(sendMode, now); err != nil {
@@ -2502,30 +2498,6 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 	default:
 		return fmt.Errorf("BUG: invalid send mode %d", sendMode)
 	}
-}
-
-// urgentPause is between packets that are sent although the window is full.
-const urgentPause = 5 * time.Millisecond
-
-// sendUrgent sends a datagram that waits although the window is full: a call must not stop
-// because of a transfer next to it. That is little compared with the window, and it counts.
-func (c *Conn) sendUrgent(now monotime.Time) (bool, error) {
-	if !c.handshakeConfirmed || c.datagramQueue == nil || c.datagramQueue.Peek() == nil ||
-		!c.urgentAt.IsZero() && now.Sub(c.urgentAt) < urgentPause || c.sendQueue.WouldBlock() {
-		return false, nil
-	}
-	c.urgentAt = now
-	buf := getPacketBuffer()
-	ecn := c.sentPacketHandler.ECNMode(true)
-	if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
-		buf.Release()
-		if err == errNothingToPack {
-			return false, nil
-		}
-		return false, err
-	}
-	c.sendQueue.Send(buf, 0, ecn)
-	return true, nil
 }
 
 func (c *Conn) sendPackets(now monotime.Time) error {

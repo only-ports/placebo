@@ -372,8 +372,6 @@ func (b *bbrSender) updateRTT(now monotime.Time) {
 	expired := !b.minRTTAt.IsZero() && now.Sub(b.minRTTAt) > bbrMinRTTWindow
 	if latest > 0 && (b.minRTT == 0 || latest <= b.minRTT || expired) {
 		b.minRTT, b.minRTTAt = latest, now
-	} else if latest > 0 && latest <= b.minRTT+b.minRTT/32 {
-		b.minRTTAt = now // as short as ever, on real lines never exactly
 	}
 	if expired && b.state != bbrProbeRTT && b.filled && b.inFlight > b.target(0.75) {
 		b.state, b.pacingGain, b.probeDoneAt = bbrProbeRTT, 1, 0
