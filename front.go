@@ -31,6 +31,7 @@ type front struct {
 	open  bool // to a stranger, there is nothing to look for any more
 	start bool // the preface has passed
 	mine  bool // what follows in buf is a request from somebody with a key
+	later bool // there is a request in buf that nobody has looked at
 
 	settings [][]byte // of the client
 	window   int64    // that the client has given to the connection
@@ -67,6 +68,11 @@ func (f *front) Read(p []byte) (int, error) {
 		}
 		if f.open {
 			return f.Conn.Read(p)
+		}
+		if f.later {
+			f.later = false
+			f.look()
+			continue
 		}
 		b := make([]byte, h2MaxFrame)
 		n, err := f.Conn.Read(b)
@@ -115,6 +121,9 @@ func (f *front) look() {
 		}
 		p := b[h2Head : h2Head+size]
 		switch {
+		case kind == h2Headers && f.pass > 0: // the usual server gets the greeting first, without waiting for this
+			f.later = true
+			return
 		case kind == h2Headers:
 			fields, ok := headersOf(flags, p)
 			if ok {
