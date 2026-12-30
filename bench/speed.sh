@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compare Placebo with VLESS + REALITY over an emulated line of 60 ms, with and without lost packets.
-# Needs Docker and a Linux binary of Xray for the same architecture: speed.sh path/to/xray
+# Needs Docker and a Linux binary of Xray 26.12 or newer for the same architecture: speed.sh path/to/xray
 set -e
 if [ "$1" = inside ]; then
 	apk add -q iproute2-tc iproute2-minimal ethtool

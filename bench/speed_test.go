@@ -202,13 +202,13 @@ func startReality(t *testing.T) []*exec.Cmd {
 			"settings": obj{"clients": []obj{{"id": user, "flow": "xtls-rprx-vision"}}, "decryption": "none"},
 			"streamSettings": obj{"network": "raw", "security": "reality", "sockopt": bbr, "realitySettings": obj{
 				"dest": cover, "serverNames": []string{coverName}, "privateKey": b64(key.Bytes()), "shortIds": []string{"ab"}}}}},
-		"outbounds": []obj{{"protocol": "freedom"}}})
+		"outbounds": []obj{{"protocol": "freedom", "settings": obj{"firewall": []obj{{"action": "allow"}}}}}}) // the site has a private address
 	time.Sleep(4 * time.Second) // it studies the cover site first
 	port, _ := strconv.Atoi(tunnelPort)
 	client := startXray(t, "client", obj{
 		"inbounds": []obj{{"listen": "127.0.0.1", "port": 1080, "protocol": "socks"}},
-		"outbounds": []obj{{"protocol": "vless", "settings": obj{"vnext": []obj{{"address": "127.0.0.1", "port": port,
-			"users": []obj{{"id": user, "encryption": "none", "flow": "xtls-rprx-vision"}}}}},
+		"outbounds": []obj{{"protocol": "vless", "settings": obj{"address": "127.0.0.1", "port": port,
+			"id": user, "encryption": "none", "flow": "xtls-rprx-vision"},
 			"streamSettings": obj{"network": "raw", "security": "reality", "sockopt": bbr, "realitySettings": obj{
 				"serverName": coverName, "fingerprint": "chrome", "publicKey": b64(key.PublicKey().Bytes()), "shortId": "ab"}}}}})
 	return []*exec.Cmd{server, client}

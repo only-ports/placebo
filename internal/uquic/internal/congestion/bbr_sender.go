@@ -90,6 +90,7 @@ const (
 	bbrSteadyGain    = 1.5
 	bbrInitialWindow = 32
 	bbrMinWindow     = 4
+	bbrAcked         = 24 // packets at least: browsers acknowledge ten at once, or after 25 ms
 	bbrMinRTTWindow  = 10 * time.Second
 	bbrProbeRTTTime  = 200 * time.Millisecond
 	bbrJudgeLoss     = 100  // packets in a round at least, to judge by those that were lost
@@ -433,7 +434,7 @@ func (b *bbrSender) enterProbeBW(now monotime.Time) {
 }
 
 func (b *bbrSender) updateWindow(acked protocol.ByteCount) {
-	want := b.target(b.cwndGain)
+	want := max(b.target(b.cwndGain), bbrAcked*b.mss)
 	if b.filled {
 		want += min(protocol.ByteCount(b.extra.get()), b.target(0.5))
 		b.cwnd = min(b.cwnd+acked, want)

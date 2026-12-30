@@ -18,8 +18,8 @@ SOCKS5 client.
   belongs to, and the packets of a call are not repeated in vain. Networks that block HTTP/3 are common, so after a third of a
   second without an answer the client goes on by HTTP/2.
 - The second one speaks HTTP/2 and is for big transfers. A download that has carried a few megabytes moves there while it
-  runs: the kernel does that work several times cheaper. The server measures the line and leaves its queues almost empty, so
-  a call or a game next to a download feels nothing of it.
+  runs: the kernel does that work several times cheaper. The sender measures the line and sends as fast as it takes the data
+  and no faster, so no queue forms and a call or a game next to a download feels nothing of it.
 - The handshake of an application leaves together with the request to the server, so opening an HTTPS site costs one round
   trip less. So does the first datagram of a UDP flow, for example a question to a name server.
 - When a connection freezes, the client notices it within seconds and goes on through the next port or address, and if
@@ -31,11 +31,11 @@ Compared with VLESS + REALITY (Vision, BBR on both sides) in Docker over an emul
 
 | | Placebo | VLESS + REALITY |
 |---|---|---|
-| open an HTTPS site | 137 ms | 245 ms |
-| a page with 40 pictures | 402 ms | 636 ms |
-| the same with 1% of packets lost | 700 ms | 858 ms |
-| download without a line, only the processor matters | 5.6 Gbit/s | 3.7 Gbit/s |
-| memory of the server and of the client | 17 and 18 MB | 29 and 30 MB |
+| open an HTTPS site | 140 ms | 247 ms |
+| a page with 40 pictures | 413 ms | 646 ms |
+| the same with 1% of packets lost | 525 ms | 944 ms |
+| download without a line, only the processor matters | 17 Gbit/s | 24 Gbit/s |
+| memory of the server and of the client | 25 and 22 MB | 30 and 38 MB |
 
 It is a synthetic test on one laptop. Repeat it with [bench/speed.sh](bench/speed.sh).
 
