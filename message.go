@@ -14,9 +14,12 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// Versions of the protocol that this package speaks, see docs/protocol.md.
+// Version is the newest version of the protocol that this package speaks, see docs/protocol.md.
+// With ReasonVersion it tells which side has to be updated.
+const Version = 2
+
 const (
-	newestVersion = 2
+	newestVersion = Version
 	oldestVersion = 2
 )
 

@@ -39,6 +39,9 @@ type ServerConfig struct {
 	// the methods CloseWrite and SetLinger of net.TCPConn, they are used to tell the end
 	// of data from a break.
 	//
+	// A connection that wraps another one may have a method Socket() net.Conn. It is asked before every Read and returns
+	// the one inside as soon as that can be read directly, which is faster, and nil before.
+	//
 	// A client learns the reason of an error if it has one, see ReasonOf, and the usual
 	// errors of package net are understood too. It is up to Dial to refuse addresses
 	// that are nobody's business, such as those of the local network.

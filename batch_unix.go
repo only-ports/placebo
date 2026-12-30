@@ -13,8 +13,8 @@ import (
 // without holding a buffer: most connections are silent most of the time. before may be nil,
 // it is called with the socket before every try. It returns no buffer without data.
 func readPooled(c net.Conn, pool *sync.Pool, skip int, before func(fd uintptr)) (b *[]byte, n int, err error) {
-	s, ok := c.(syscall.Conn)
-	if !ok {
+	s := socketOf(c)
+	if s == nil {
 		return readPlain(c, pool, skip)
 	}
 	raw, err := s.SyscallConn()
@@ -49,6 +49,22 @@ func readPooled(c net.Conn, pool *sync.Pool, skip int, before func(fd uintptr)) 
 		return nil, 0, &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: rerr}
 	}
 	return nil, 0, io.EOF
+}
+
+// socketOf returns what can be read past the methods of a connection, or nil. A type that has a socket inside may do
+// something in Read, and then its method SyscallConn is only borrowed. See ServerConfig.Dial.
+func socketOf(c net.Conn) syscall.Conn {
+	switch c := c.(type) {
+	case *net.TCPConn:
+		return c
+	case *net.UnixConn:
+		return c
+	case interface{ Socket() net.Conn }:
+		if inside := c.Socket(); inside != nil {
+			return socketOf(inside)
+		}
+	}
+	return nil
 }
 
 // fill reads what is there. TLS can do nothing with a part of a record, so the kernel is

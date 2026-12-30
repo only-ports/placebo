@@ -3,6 +3,7 @@ package placebo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -386,5 +387,55 @@ func TestQUICKeepsQuietStreams(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	if n := r.seen.Load() - before; n > 1 {
 		t.Errorf("%d packets without a stream", n)
+	}
+}
+
+// Nobody but the server itself tells clients of HTTP/3 that it stops: the kernel does that only for TCP.
+func TestStoppedServerSaysGoodbye(t *testing.T) {
+	target := listen(t)
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	for range 5 {
+		w := newWorld(t, nil)
+		packets, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = w.server.ServeQUIC(packets) }()
+		cfg := w.cl
+		cfg.QUIC = []string{packets.LocalAddr().String()}
+		cfg.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if network != "udp" {
+				return nil, errors.New("only HTTP/3")
+			}
+			return new(net.Dialer).DialContext(ctx, network, address)
+		}
+		c, err := NewClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := c.DialContext(t.Context(), "tcp", target.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		start := time.Now()
+		w.server.Close()
+		took := time.Since(start)
+		_, err = conn.Read(make([]byte, 1))
+		if waited := time.Since(start); err == nil || waited > time.Second {
+			t.Errorf("the client noticed after %v: %v", waited, err)
+		}
+		if took > time.Second {
+			t.Error("closing took", took)
+		}
+		c.Close()
 	}
 }

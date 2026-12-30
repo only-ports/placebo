@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -325,5 +327,65 @@ func TestPingBeforeFirstStream(t *testing.T) {
 	}
 	if n := w.paths[0].conns.Load(); n != 1 {
 		t.Errorf("%d connections", n)
+	}
+}
+
+// wrapped takes the first two bytes away, like the header of a proxy behind the server.
+type wrapped struct {
+	*net.TCPConn
+	isPast, tells bool
+	direct        *atomic.Int32
+}
+
+func (w *wrapped) Read(p []byte) (int, error) {
+	if !w.isPast {
+		if _, err := io.ReadFull(w.TCPConn, make([]byte, 2)); err != nil {
+			return 0, err
+		}
+		w.isPast = true
+	}
+	return w.TCPConn.Read(p)
+}
+
+func (w *wrapped) Socket() net.Conn {
+	if !w.isPast || !w.tells {
+		return nil
+	}
+	w.direct.Add(1)
+	return w.TCPConn
+}
+
+func TestWrappedTarget(t *testing.T) {
+	ln := listen(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = c.Write([]byte("no"))
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	for _, tells := range []bool{false, true} {
+		var direct atomic.Int32
+		w := newWorld(t, func(s *ServerConfig, _ *ClientConfig, _ *ClientTuning) {
+			s.Dial = func(ctx context.Context, _, network, address string) (net.Conn, error) {
+				c, err := new(net.Dialer).DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return &wrapped{TCPConn: c.(*net.TCPConn), tells: tells, direct: &direct}, nil
+			}
+		})
+		if err := w.roundTrip(t, ln.Addr().String(), 1<<20); err != nil {
+			t.Errorf("tells %v: %v", tells, err)
+		}
+		if tells != (direct.Load() > 0) && runtime.GOOS != "windows" {
+			t.Errorf("tells %v: read directly %d times", tells, direct.Load())
+		}
 	}
 }

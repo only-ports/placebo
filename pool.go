@@ -318,6 +318,7 @@ func (p *pool) changeBrowser(from string) string {
 type Status struct {
 	Address     string // of a live connection, empty if there is none
 	Browser     string // that it looks like
+	HTTP3       bool   // one of them speaks HTTP/3
 	Connections int
 	Streams     int
 	In, Out     int64         // bytes on the wire since the client was made
@@ -331,6 +332,7 @@ func (p *pool) status() Status {
 		Took: time.Duration(p.lastOpen.Load())}
 	for _, c := range p.carriers {
 		st.Address, st.Browser = c.addr, c.browser
+		st.HTTP3 = st.HTTP3 || c.quic()
 		st.Streams += len(c.streams)
 		st.In += c.watch.in.Load()
 		st.Out += c.watch.out.Load()
