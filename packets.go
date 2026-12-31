@@ -21,11 +21,14 @@ type packetSocket struct {
 	// Used by the reader only.
 	last time.Time
 	flow float64 // packets in a millisecond, lately
+	more bool    // the last read has not taken everything
 }
 
 const (
-	gatherFrom = 3 // packets in a millisecond
-	gatherFor  = 500 * time.Microsecond
+	// Packets in a millisecond. When more of them come, many are there each time anyway, and a pause, which may take
+	// twice as long as it should, would be enough to fill the buffer of the socket.
+	gatherFrom, gatherTo = 3, 25
+	gatherFor            = 500 * time.Microsecond
 
 	// Everywhere else, on Android too, ReadBatch returns one packet at a time. A pause before each of them
 	// would only limit the speed.
@@ -38,10 +41,11 @@ func newPacketSocket(c *net.UDPConn, connected bool, w *watch) *packetSocket {
 
 // ReadBatch is called by QUIC where the system can read many packets at once.
 func (s *packetSocket) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
-	if readsMany && len(ms) > 1 && s.flow > gatherFrom {
+	if readsMany && len(ms) > 1 && !s.more && s.flow > gatherFrom && s.flow < gatherTo {
 		time.Sleep(gatherFor)
 	}
 	n, err := s.batch.ReadBatch(ms, flags)
+	s.more = n == len(ms)
 	now := time.Now()
 	passed := max(now.Sub(s.last).Seconds()*1000, 0.01)
 	s.last = now

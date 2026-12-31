@@ -43,3 +43,44 @@ func TestNoWaitForSinglePackets(t *testing.T) {
 		t.Errorf("%d packets that were there already took %v, more than %v", bursts*packets, took, most)
 	}
 }
+
+// What is there already has to be read without a pause too, or the pause limits the speed.
+func TestNoWaitForWhatIsThere(t *testing.T) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	out, err := net.Dial("udp4", c.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	s := newPacketSocket(c, false, nil)
+	ms := make([]ipv4.Message, 4)
+	for i := range ms {
+		ms[i].Buffers = [][]byte{make([]byte, 100)}
+	}
+	const bursts, packets = 20, 80
+	var took time.Duration
+	for range bursts {
+		for range packets {
+			if _, err := out.Write(make([]byte, 100)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		start := time.Now()
+		for got := 0; got < packets; {
+			n, err := s.ReadBatch(ms, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got += n
+		}
+		took += time.Since(start)
+	}
+	if most := bursts * packets / 4 * gatherFor / 4; took > most {
+		t.Errorf("%d packets that were there already took %v, more than %v", bursts*packets, took, most)
+	}
+}
