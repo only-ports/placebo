@@ -48,6 +48,10 @@ const MaxServerUnprocessedPackets = 1024
 // MaxConnUnprocessedPackets is the max number of packets stored in each connection that are not yet processed.
 const MaxConnUnprocessedPackets = 256
 
+// MaxTrustedUnprocessedPackets is the same for a peer that is known. A processor that is too slow for the line gets behind,
+// and the sender should notice it by the time and not by lost packets.
+const MaxTrustedUnprocessedPackets = 4096
+
 // SkipPacketInitialPeriod is the initial period length used for packet number skipping to prevent an Optimistic ACK attack.
 // Every time a packet number is skipped, the period is doubled, up to SkipPacketMaxPeriod.
 const SkipPacketInitialPeriod PacketNumber = 256

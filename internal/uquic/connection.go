@@ -175,6 +175,7 @@ type Conn struct {
 
 	notifyReceivedPacket chan struct{}
 	sendingScheduled     chan struct{}
+	trusted              atomic.Bool
 	receivedPacketMx     sync.Mutex
 	receivedPackets      ringbuffer.RingBuffer[receivedPacket]
 
@@ -1973,7 +1974,11 @@ func (c *Conn) handlePacket(p receivedPacket) {
 	c.receivedPacketMx.Lock()
 	// Discard packets once the amount of queued packets is larger than
 	// the channel size, protocol.MaxConnUnprocessedPackets
-	if c.receivedPackets.Len() >= protocol.MaxConnUnprocessedPackets {
+	limit := protocol.MaxConnUnprocessedPackets
+	if c.perspective == protocol.PerspectiveClient || c.trusted.Load() {
+		limit = protocol.MaxTrustedUnprocessedPackets
+	}
+	if c.receivedPackets.Len() >= limit {
 		if c.qlogger != nil {
 			var datagramID qlog.DatagramID
 			if wire.IsLongHeaderPacket(p.data[0]) {
@@ -2993,6 +2998,7 @@ func widen(fc any, size uint64) {
 // Trust lets the peer send more at once and open more streams than the transport
 // parameters have said, which everybody sees.
 func (c *Conn) Trust(stream, conn uint64, streams int) {
+	c.trusted.Store(true)
 	c.streamWindow.Store(int64(stream))
 	widen(c.connFlowController, conn)
 	c.streamsMap.incomingBidiStreams.Allow(uint64(streams))

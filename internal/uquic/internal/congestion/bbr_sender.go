@@ -95,7 +95,9 @@ const (
 	bbrSteadyGain    = 1.5
 	bbrInitialWindow = 32
 	bbrMinWindow     = 4
-	bbrAcked         = 24 // packets at least: browsers acknowledge ten at once, or after 25 ms
+	bbrAtOnce        = 128  // packets, about what a page needs
+	bbrEvenGain      = 1.75 // more is not needed to double in every round
+	bbrAcked         = 24   // packets at least: browsers acknowledge ten at once, or after 25 ms
 	bbrMinRTTWindow  = 10 * time.Second
 	bbrProbeRTTTime  = 200 * time.Millisecond
 	bbrJudgeLoss     = 100  // packets in a round at least, to judge by those that were lost
@@ -204,8 +206,13 @@ func (b *bbrSender) pacingRate() float64 {
 	rate := gain * bw
 	if !b.filled && b.minRTT > 0 {
 		// So far it is only known what the application had to send. A page after some
-		// small things must not crawl because of that, the window is limit enough.
-		rate = max(rate, bbrHighGain*float64(b.cwnd)/b.minRTT.Seconds())
+		// small things must not crawl because of that, the window is limit enough. But a large
+		// window at once is more than the socket of a receiver has room for.
+		gain := bbrHighGain
+		if b.cwnd > bbrAtOnce*b.mss {
+			gain = bbrEvenGain
+		}
+		rate = max(rate, gain*float64(b.cwnd)/b.minRTT.Seconds())
 	}
 	return rate
 }
@@ -262,7 +269,10 @@ func (b *bbrSender) OnPacketSent(now monotime.Time, inFlight protocol.ByteCount,
 // count: an application that writes piece by piece makes one after every piece.
 func (b *bbrSender) OnAppLimited(inFlight protocol.ByteCount) {
 	if b.state != bbrProbeRTT && b.minRTT > 0 && b.bandwidth() > 0 && inFlight >= b.target(0.75) {
-		return
+		// As long as the end of the line is not known, what looks like a full line may be all that a page had to send.
+		if b.filled || inFlight >= b.cwnd*3/4 {
+			return
+		}
 	}
 	b.appLimited = max(1, b.delivered+inFlight)
 }

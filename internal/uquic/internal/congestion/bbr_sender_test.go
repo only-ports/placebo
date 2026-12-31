@@ -397,3 +397,35 @@ func TestCalm(t *testing.T) {
 	at(60*time.Second, false)
 	want(49 * time.Second / 4)
 }
+
+// Pages that ask for the same amount in every round trip do not show the end of the line.
+func TestPagesDoNotFillTheLine(t *testing.T) {
+	const delay, each = 30 * time.Millisecond, 120 // packets in a round, a third of what 100 Mbit/s take
+	rtt := &utils.RTTStats{}
+	s := NewBBRSender(rtt, simPacket).(*bbrSender)
+	now, pn, inFlight := monotime.Now(), protocol.PacketNumber(0), protocol.ByteCount(0)
+	for range 40 {
+		first := pn
+		for range each {
+			if !s.CanSend(inFlight) {
+				break
+			}
+			inFlight += simPacket
+			s.OnPacketSent(now, inFlight, pn, simPacket, true)
+			pn++
+		}
+		if pn-first == each {
+			s.OnAppLimited(inFlight)
+		}
+		rtt.UpdateRTT(delay, 0)
+		for i := first; i < pn; i++ {
+			before := inFlight
+			inFlight -= simPacket
+			s.OnPacketAcked(i, simPacket, before, now.Add(delay+time.Duration(i-first)*100*time.Microsecond))
+		}
+		now = now.Add(delay + each*100*time.Microsecond)
+	}
+	if s.filled {
+		t.Errorf("the line is taken for full at %.0f Mbit/s", s.Bandwidth()/mbit)
+	}
+}

@@ -15,6 +15,9 @@ What is different here:
 - It tells a network that drops what is above a limit from a line that loses packets by itself (`ConnectionStats.Limited`).
 - A client acknowledges as rarely as Chrome does: every second packet at first, every tenth after a hundred
   (`received_packet_tracker.go`).
+- A large window goes out evenly also at the start, because the socket of a receiver has little room, and pages that ask for the
+  same amount again and again are not taken for the end of the line (`bbr_sender.go`).
+- Packets of a peer that is known wait in a longer queue before any are dropped (`MaxTrustedUnprocessedPackets`).
 - `Conn.Ping` asks the other side for a sign of life. `Conn.Trust` lets a peer send more than the transport parameters have said,
   which everybody sees.
 - Fixed: a connection ended when a probe was due and all that could be repeated in it belonged to cancelled streams
