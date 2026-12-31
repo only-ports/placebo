@@ -393,7 +393,11 @@ var betterHere = func(q *quic.Conn, isTCPFaster bool) bool {
 	speed := float64(s.Bandwidth)
 	// Some networks know QUIC and let only a little of it through. TCP may be much faster there, and is no worse when
 	// the limit is for everything.
-	return s.LineLoss > muchLost && speed < slowLine && !s.Limited && !isTCPFaster || speed*s.MinRTT.Seconds() > kernelHolds()
+	if s.LineLoss > muchLost && speed < slowLine && !s.Limited && !isTCPFaster {
+		return true
+	}
+	// A wide line is more than one connection of TCP can fill, but where the processor is the limit QUIC can not do it either.
+	return speed*s.MinRTT.Seconds() > kernelHolds() && !isProcessorBusy()
 }
 
 // uploadStays is the same for what a client sends. Without BBR its TCP sends a third less after every lost packet and needs

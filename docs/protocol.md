@@ -185,7 +185,8 @@ Then a stream may leave that has carried 1 MB itself, or 128 KB for ten round tr
 slow line get little each. A client that has seen TCP carry much more than HTTP/3 on a network need not wait for the others there:
 128 KB are enough until the network changes, or for some minutes. A server refuses with code `3` to take a stream from HTTP/3 to
 HTTP/2 when that would make it slower: if its kernel has no BBR, if more than one of 200 packets is lost on a line of less than
-150 Mbit/s, or if the line holds more than the buffer of a TCP connection.
+150 Mbit/s, or if the line holds more than the buffer of a TCP connection. The last one does not count when the processor of the
+server has nothing left: HTTP/3 can not fill such a line then either, and two connections of TCP carry more for less work.
 
 For an upload the client decides that by itself. If its kernel has no BBR, TCP slows down after every lost packet and needs
 seconds to recover, five to ten on a fast line. So the upload leaves only when it is faster than 150 Mbit/s, no packet was lost for that long, the losses
