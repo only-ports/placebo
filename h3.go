@@ -189,8 +189,9 @@ func (p *h3Pipe) loose() looseDatagrams { return p.s }
 
 // together lets two connections share what they know about the speed of the line. Next to a
 // big transfer the other connection could not measure it, and a page would come through
-// slowly. And a big transfer that moves should not have to fill the queue to find it out.
-func together(small, big pipe) {
+// slowly. And a big transfer that moves should not have to fill the queue to find it out. With isFaster the big one has more
+// for itself than the other.
+func together(small, big pipe, isFaster bool) {
 	a, ok := small.(interface{ connection() *quic.Conn })
 	b, ok2 := big.(*h2Stream)
 	if !ok || !ok2 {
@@ -198,7 +199,7 @@ func together(small, big pipe) {
 	}
 	if q := a.connection(); q != nil {
 		known := q.ConnectionStats()
-		if known.Limited {
+		if known.Limited || isFaster {
 			return // that is the speed of a limit for QUIC, and the other one is too much for it
 		}
 		if b.h.pace != nil {
@@ -382,8 +383,8 @@ const (
 	slowLine = 150e6 / 8 // bytes per second
 )
 
-// betterHere tells whether big transfers should stay in this connection.
-func betterHere(q *quic.Conn) bool {
+// betterHere tells whether big transfers should stay in this connection. A client may have measured that TCP is faster.
+var betterHere = func(q *quic.Conn, isTCPFaster bool) bool {
 	if !kernelHasBBR() {
 		return true
 	}
@@ -391,7 +392,7 @@ func betterHere(q *quic.Conn) bool {
 	speed := float64(s.Bandwidth)
 	// Some networks know QUIC and let only a little of it through. TCP may be much faster there, and is no worse when
 	// the limit is for everything.
-	return s.LineLoss > muchLost && speed < slowLine && !s.Limited || speed*s.MinRTT.Seconds() > kernelHolds()
+	return s.LineLoss > muchLost && speed < slowLine && !s.Limited && !isTCPFaster || speed*s.MinRTT.Seconds() > kernelHolds()
 }
 
 // h3Way is a connection of a client.

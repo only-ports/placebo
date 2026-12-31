@@ -65,6 +65,7 @@ know if the number is below 128, and answers with code `3` if it is 128 or above
 |---|---|
 | `1` | for a check: how many bytes to send back, 4 bytes, at most 1048576 |
 | `2` | for TCP, UDP and going on: the name of the stream, 16 bytes |
+| `3` | for going on: the client has measured that this connection is faster, no value |
 
 In a request for TCP or UDP the port is not zero and the host is an IP address without a zone or a name made of letters,
 digits, `.`, `-` and `_`. Anything else is malformed.
@@ -187,6 +188,11 @@ the buffer of a TCP connection.
 Some networks recognize QUIC and let only a little of it through, and that looks like a line that loses packets. The server tells
 them apart by the start of a transfer: a limit drops most of what comes too fast and little of the rest, a bad line drops the
 same part at any speed. Where there is a limit, the stream may leave.
+
+A limit with a queue drops nothing, and with a few packets lost somewhere else it looks like a bad line to the end. So a client
+that is refused may measure: it asks for a few megabytes by checks through the connection of HTTP/2, and if they come much
+faster than what it gets by HTTP/3, it asks again with option `3`. Then the server does not count the lost packets. One
+measurement is enough for all streams and for some minutes, until the network changes.
 
 ### Padding
 

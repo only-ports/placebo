@@ -133,7 +133,7 @@ func TestKeysAreNotPrinted(t *testing.T) {
 
 func FuzzRequest(f *testing.F) {
 	for _, r := range []request{{version: 1, kind: kindTCP, host: "example.com", port: 443}, {version: 1, kind: kindCheck, size: 5},
-		{version: 2, kind: kindGoOn, stream: streamID{1}}} {
+		{version: 2, kind: kindGoOn, stream: streamID{1}}, {version: 2, kind: kindGoOn, stream: streamID{1}, faster: true}} {
 		cookie, _ := r.seal(Key{}, nil)
 		raw, _ := b64.DecodeString(cookie)
 		f.Add(raw[:len(raw)-signatureSize])

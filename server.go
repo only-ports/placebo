@@ -398,7 +398,7 @@ func (s *Server) goOn(p pipe, access Access, req request, answer func(error) boo
 		answer(&Error{Reason: ReasonFailed})
 		return
 	}
-	if from, ok := f.first().(*h3Pipe); ok && betterHere(from.quic) {
+	if from, ok := f.first().(*h3Pipe); ok && betterHere(from.quic, req.faster) {
 		answer(&Error{Reason: ReasonUnsupported})
 		return
 	}
@@ -406,7 +406,7 @@ func (s *Server) goOn(p pipe, access Access, req request, answer func(error) boo
 		answer(&Error{Reason: ReasonFailed})
 		return
 	}
-	together(f.first(), p)
+	together(f.first(), p, req.faster)
 	if answer(nil) && f.goOn(p) {
 		<-f.done
 	}

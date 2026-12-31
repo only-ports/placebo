@@ -43,6 +43,7 @@ const (
 const (
 	optionSize     = 1
 	optionStream   = 2   // the name of a stream, which it can be moved by
+	optionFaster   = 3   // the client has measured that a stream is better off where it wants to go on
 	optionRequired = 128 // options from here on can not be skipped
 )
 
@@ -54,6 +55,7 @@ type request struct {
 	port    uint16
 	size    uint32 // of the answer to a check
 	stream  streamID
+	faster  bool // where a stream goes on
 }
 
 // streamID is what a client calls a stream: random bytes. With them it can ask to go on
@@ -134,6 +136,9 @@ func (r request) seal(key Key, binding []byte) (cookie string, signature []byte)
 	if r.stream != (streamID{}) {
 		b = append(b, optionStream, 0, byte(len(r.stream)))
 		b = append(b, r.stream[:]...)
+	}
+	if r.faster {
+		b = append(b, optionFaster, 0, 0)
 	}
 	signature = key.sign([]byte("placebo request"), binding, b)
 	return b64.EncodeToString(append(b, signature...)), signature
@@ -224,6 +229,11 @@ func (s sealedRequest) open() (request, error) {
 				return r, because(ReasonMalformed, errMalformed)
 			}
 			r.stream = streamID(value)
+		case number == optionFaster && r.kind == kindGoOn:
+			if size != 0 {
+				return r, because(ReasonMalformed, errMalformed)
+			}
+			r.faster = true
 		case number >= optionRequired:
 			return r, because(ReasonUnsupported, errors.New("unknown option"))
 		}

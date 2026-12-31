@@ -171,6 +171,8 @@ type pool struct {
 	quicRTT         atomic.Int64 // nanoseconds, of the last connection by HTTP/3
 
 	wide bool // one TCP connection is not enough for the line; guarded by mu
+
+	compared *comparison // the last one on this network; guarded by mu
 }
 
 // round is one try to open the first connection, for everybody who needs it: a
@@ -264,6 +266,7 @@ func (p *pool) reset() {
 	p.browsers = p.cfg.browsers()
 	p.quicRTT.Store(0)
 	p.wide = false
+	p.compared = nil
 }
 
 // close is a reset after which nothing opens any more.

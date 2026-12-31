@@ -42,6 +42,7 @@ type bbrSender struct {
 	probeDoneAt monotime.Time
 	probeRound  bool
 
+	peak        float64 // the most this connection has got of a full line
 	fullBW      float64
 	fullBWCount int
 	filled      bool
@@ -96,6 +97,7 @@ const (
 	bbrProbeRTTTime  = 200 * time.Millisecond
 	bbrJudgeLoss     = 100  // packets in a round at least, to judge by those that were lost
 	bbrShort         = 4    // rounds
+	bbrTrust         = 1.5  // times what it has seen itself
 	bbrJudgeLine     = 1000 // packets
 	bbrStartupQueue  = 4 * time.Millisecond
 	bbrStartupLoss   = 0.1 // of a round: the queue has overflown, this is no random loss
@@ -128,8 +130,12 @@ func (b *bbrSender) bandwidth() float64 {
 	}
 	// Something short may use the whole line. Who has more to send has to share it with
 	// the other connection, and finds out how much there is for both.
-	if b.known != nil && b.busy < bbrShort {
-		return max(own, b.known())
+	if known := b.known; known != nil && b.busy < bbrShort {
+		speed := known()
+		if b.peak > 0 { // a network may give less to one of them, and what this one has seen itself is certain
+			speed = min(speed, bbrTrust*b.peak)
+		}
+		return max(own, speed)
 	}
 	return own
 }
@@ -276,6 +282,9 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 		b.busy = 0
 	} else {
 		b.busy++
+	}
+	if b.filled && b.busy >= bbrShort {
+		b.peak = max(b.peak, b.bw.get())
 	}
 	// A bad line may lose that many in a round by chance, it often takes several neighbours
 	// at once. A guard takes them in one round after the other, or a large part of very many.

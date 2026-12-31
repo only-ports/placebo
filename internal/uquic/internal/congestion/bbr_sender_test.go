@@ -308,6 +308,19 @@ func TestBBRKnowsGuards(t *testing.T) {
 	}
 }
 
+// Another connection may get much more from a network than this one ever will.
+func TestBBRTrustsItself(t *testing.T) {
+	b := NewBBRSender(&utils.RTTStats{}, simPacket).(*bbrSender)
+	b.SetLineSpeed(func() float64 { return 300 * mbit })
+	if got := b.bandwidth(); got != 300*mbit {
+		t.Error("it knows nothing better:", got/mbit)
+	}
+	b.peak = 30 * mbit
+	if got := b.bandwidth(); got > 50*mbit {
+		t.Error("it has seen the end of the line:", got/mbit)
+	}
+}
+
 func TestBBR(t *testing.T) {
 	for name, c := range map[string]struct {
 		line

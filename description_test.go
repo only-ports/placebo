@@ -1151,6 +1151,7 @@ func TestDescribedGoingOn(t *testing.T) {
 		"no name":      requestMessage(server.key, kindGoOn, "", 0),
 		"a short name": requestMessage(server.key, kindGoOn, "", 0, option{2, []byte{1}}),
 		"a host":       requestMessage(server.key, kindGoOn, "a.test", 1, name),
+		"more to say":  requestMessage(server.key, kindGoOn, "", 0, name, option{3, []byte{1}}),
 	} {
 		if _, answer, err := second.open(timeout(t), message); err != nil || answer.code != 4 {
 			t.Errorf("%s: %+v, %v", what, answer, err)

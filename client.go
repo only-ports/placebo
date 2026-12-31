@@ -310,7 +310,7 @@ func (s *stream) received(n int) {
 // sent is called for everything that goes.
 func (s *stream) sent(n int) {
 	if s.isBig(&s.meter.up, &s.carrier.up, n) {
-		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic) {
+		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic, false) {
 			s.move()
 		}
 	}
@@ -374,7 +374,8 @@ func (s *stream) ask(c *carrier) bool {
 	if !s.promise() {
 		return false
 	}
-	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id}.seal(s.client.cfg.Key, c.binding)
+	isFaster := s.carrier.quic() && s.client.pool.knowsFaster()
+	cookie, signature := request{version: newestVersion, kind: kindGoOn, stream: s.id, faster: isFaster}.seal(s.client.cfg.Key, c.binding)
 	p, err := c.way.open(cookie)
 	if err != nil {
 		s.refuse() // the server has not heard of it
@@ -388,12 +389,13 @@ func (s *stream) ask(c *carrier) bool {
 		p.cancel()
 		return false
 	}
-	if checkAnswer(fields, s.client.cfg.Key, c.binding, signature) != nil {
+	if err := checkAnswer(fields, s.client.cfg.Key, c.binding, signature); err != nil {
 		s.refuse()
 		p.cancel()
-		return false
+		// The server sees lost packets and takes the line for a bad one, where TCP is worse. Or the network does that to QUIC.
+		return ReasonOf(err) == ReasonUnsupported && !isFaster && s.carrier.quic() && s.client.isFaster(c, s.carrier) && s.ask(c)
 	}
-	together(s.first(), p)
+	together(s.first(), p, isFaster)
 	if !s.flow.goOn(p) {
 		p.cancel()
 		return false
