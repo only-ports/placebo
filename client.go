@@ -350,6 +350,9 @@ func (s *stream) isBig(c *carrier, own, all *run, n int) bool {
 	case s.client.pool.knowsFaster():
 		return true
 	}
+	if all.grows.Load() && all.lasts() < startsMost*c.rtt {
+		return false // the end of the line is not known yet, and that decides about the place
+	}
 	return together >= t.HeavyQUIC && all.lasts() >= long && (bytes >= t.Heavy || own.lasts() >= max(long, partLasts))
 }
 
@@ -362,7 +365,10 @@ const (
 
 // startsWorth is how many round trips a transfer has to last before it may change to a
 // connection that starts anew.
-const startsWorth = 10
+const (
+	startsWorth = 10
+	startsMost  = 30 // by then every line is full
+)
 
 func (s *stream) move() {
 	if s.moving.CompareAndSwap(false, true) {

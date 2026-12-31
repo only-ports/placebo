@@ -33,6 +33,12 @@ var kernelHasBBR = sync.OnceValue(func() bool {
 // kernelHolds is how many bytes a TCP connection can have on its way: what waits for an
 // acknowledgement takes up a buffer, and more than the data itself.
 var kernelHolds = sync.OnceValue(func() float64 {
+	if fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0); err == nil {
+		defer unix.Close(fd)
+		if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, sendBuffer) == nil {
+			return othersHold
+		}
+	}
 	most := 4 << 20 // of a buffer, usual in Linux
 	if b, err := os.ReadFile("/proc/sys/net/ipv4/tcp_wmem"); err == nil {
 		if f := strings.Fields(string(b)); len(f) == 3 {
@@ -41,8 +47,16 @@ var kernelHolds = sync.OnceValue(func() float64 {
 			}
 		}
 	}
-	return 0.7 * float64(most)
+	return min(0.7*float64(most), othersHold)
 })
+
+const (
+	// sendBuffer is enough for 700 Mbit/s over 100 ms. Only a program with the rights of an administrator may have more
+	// than the system gives by itself. It takes no memory before something is on the way.
+	sendBuffer = 8 << 20
+	// othersHold is what the usual receiver has room for: more on the way does not help.
+	othersHold = 3.6 * (1 << 20)
+)
 
 // maxUnsent is how much may wait in the kernel behind what is already on its way.
 const maxUnsent = 64 << 10
@@ -70,6 +84,7 @@ func tune(c net.Conn) {
 	if raw, err := t.SyscallConn(); err == nil {
 		_ = raw.Control(func(fd uintptr) {
 			_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, sendBuffer)
 			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, maxUnsent)
 			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(maxSilence.Milliseconds()))
 		})

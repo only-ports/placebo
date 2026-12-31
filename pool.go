@@ -23,10 +23,14 @@ type run struct {
 
 	// The last piece of it, and the best speed of one in bytes per second.
 	pieceAt, pieceFrom, best atomic.Int64
+	grows                    atomic.Bool // it was much faster than those before
 }
 
 // runPiece is long enough for what a lost packet has held up not to look like a fast line.
-const runPiece = 200 * time.Millisecond
+const (
+	runPiece = 200 * time.Millisecond
+	runGrows = 1.25
+)
 
 // add returns how many bytes it is by now.
 func (r *run) add(n int, pause time.Duration) int64 {
@@ -37,11 +41,14 @@ func (r *run) add(n int, pause time.Duration) int64 {
 		r.pieceAt.Store(now)
 		r.pieceFrom.Store(0)
 		r.best.Store(0)
+		r.grows.Store(true)
 	}
 	bytes := r.bytes.Add(int64(n))
 	if at := r.pieceAt.Load(); now-at > int64(runPiece) && r.pieceAt.CompareAndSwap(at, now) {
 		speed := float64(bytes-r.pieceFrom.Swap(bytes)) / time.Duration(now-at).Seconds()
-		r.best.Store(max(r.best.Load(), int64(speed)))
+		best := r.best.Load()
+		r.grows.Store(speed > runGrows*float64(best))
+		r.best.Store(max(best, int64(speed)))
 	}
 	return bytes
 }
