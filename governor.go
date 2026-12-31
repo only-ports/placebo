@@ -43,6 +43,7 @@ type lineState struct {
 	delivered uint64 // bytes since the start, with them
 	minRTT    time.Duration
 	rtt       time.Duration // now, smoothed
+	busy      time.Duration // since the start, how long there was something to send
 
 	packets, repeated uint32 // since the start
 }
@@ -137,7 +138,9 @@ func (g *governor) pass() {
 		g.lost = min(float64(s.repeated-g.judged.repeated)/float64(sent), 0.1)
 		g.judged = s
 	}
-	if old.minRTT == 0 || passed > 4*round { // too long ago to tell a speed
+	// After a long time the speed is only known if there was something to send all along. On a slow line it always takes so
+	// long, and so it does when the limit has been set too low by mistake: it has to rise again.
+	if old.minRTT == 0 || passed > 4*round && s.busy-old.busy < passed*3/4 {
 		return
 	}
 	rate := float64(s.delivered-old.delivered) / passed.Seconds()

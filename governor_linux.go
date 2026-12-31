@@ -62,5 +62,5 @@ func (k kernelLine) look() (lineState, bool) {
 	}
 	onTheWay := max(0, int64(i.Unacked)+int64(i.Retrans)-int64(i.Sacked)-int64(i.Lost))
 	return lineState{waiting: onTheWay*int64(i.Snd_mss) + int64(i.Notsent_bytes), delivered: uint64(i.Delivered) * uint64(i.Snd_mss),
-		minRTT: time.Duration(i.Min_rtt) * time.Microsecond, rtt: time.Duration(i.Rtt) * time.Microsecond, packets: i.Data_segs_out, repeated: i.Total_retrans}, true
+		minRTT: time.Duration(i.Min_rtt) * time.Microsecond, rtt: time.Duration(i.Rtt) * time.Microsecond, packets: i.Data_segs_out, busy: time.Duration(i.Busy_time) * time.Microsecond, repeated: i.Total_retrans}, true
 }

@@ -184,6 +184,10 @@ where it is. A server refuses with code `3` to take a stream from HTTP/3 to HTTP
 kernel has no BBR, if more than one of 200 packets is lost on a line of less than 150 Mbit/s, or if the line holds more than
 the buffer of a TCP connection.
 
+Some networks recognize QUIC and let only a little of it through, and that looks like a line that loses packets. The server tells
+them apart by the start of a transfer: a limit drops most of what comes too fast and little of the rest, a bad line drops the
+same part at any speed. Where there is a limit, the stream may leave.
+
 ### Padding
 
 A TLS handshake inside of the tunnel can be recognized by the sizes of its messages. So the first 8 frames of each

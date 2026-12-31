@@ -51,6 +51,8 @@ type simResult struct {
 	lost   float64       // of what was sent after the first seconds
 	first  time.Duration // until 1 MB has arrived
 	more   time.Duration // until 16 MB have
+
+	limited bool
 }
 
 const simPacket = protocol.ByteCount(1400)
@@ -248,7 +250,8 @@ func simulate(l line, last time.Duration) simResult {
 		e.do()
 	}
 	slices.Sort(waits)
-	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first, more: more, lost: 1 - float64(passed3)/float64(max(1, after3))}
+	r := simResult{share: float64(counted) / (last - warm).Seconds() / l.rate, first: first, more: more, lost: 1 - float64(passed3)/float64(max(1, after3)),
+		limited: s.(*bbrSender).Limited()}
 	if len(waits) > 0 {
 		r.queued = waits[len(waits)*95/100]
 	}
@@ -277,6 +280,30 @@ func TestBBRStarts(t *testing.T) {
 		t.Logf("%.0f%% loss in groups of %d: 1 MB after %s, 16 MB after %s", 100*loss, c.clump, show(firsts), show(mores))
 		if firsts[0] == 0 || firsts[len(firsts)-1] > 700*time.Millisecond || mores[0] == 0 || mores[len(mores)-1] > 2500*time.Millisecond {
 			t.Error("too slow")
+		}
+	}
+}
+
+// A guard and a bad line both lose packets, but only to the guard it matters how fast they come.
+func TestBBRKnowsGuards(t *testing.T) {
+	guard := line{rate: 30 * mbit, delay: 15 * time.Millisecond, spare: 60 << 10}
+	bad := line{rate: 100 * mbit, delay: 15 * time.Millisecond, queue: 1000}
+	for _, c := range []struct {
+		line
+		loss  float64
+		clump int
+		want  bool
+	}{{guard, 0, 1, true}, {guard, 0.01, 1, true}, {guard, 0.03, 1, true}, {bad, 0, 1, false}, {bad, 0.01, 1, false}, {bad, 0.03, 16, false}, {bad, 0.1, 1, false}} {
+		wrong := 0
+		for seed := range uint64(20) {
+			l := c.line
+			l.loss, l.clump, l.seed = c.loss, c.clump, seed
+			if simulate(l, 3*time.Second).limited != c.want {
+				wrong++
+			}
+		}
+		if wrong > 0 {
+			t.Errorf("%.0f%% loss in groups of %d, a guard %v: wrong %d times of 20", 100*c.loss, c.clump, c.want, wrong)
 		}
 	}
 }

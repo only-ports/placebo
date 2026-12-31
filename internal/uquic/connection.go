@@ -836,6 +836,8 @@ type ConnectionStats struct {
 	// LineLoss is the part of bytes that the line loses by itself, and not because
 	// a queue was full. It is 0 as long as too few were sent to tell.
 	LineLoss float64
+	// Limited tells that something on the way drops what is above a limit, and that this is where the losses come from.
+	Limited bool
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -853,6 +855,7 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		PacketsLost:     c.connStats.PacketsLost.Load(),
 		Bandwidth:       c.connStats.Bandwidth.Load(),
 		LineLoss:        float64(c.connStats.LineLoss.Load()) / 1e6,
+		Limited:         c.connStats.Limited.Load(),
 	}
 }
 

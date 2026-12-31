@@ -479,9 +479,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if c, ok := h.congestion.(interface {
 		Bandwidth() float64
 		LineLoss() float64
+		Limited() bool
 	}); ok {
 		h.connStats.Bandwidth.Store(uint64(c.Bandwidth()))
 		h.connStats.LineLoss.Store(uint64(c.LineLoss() * 1e6))
+		h.connStats.Limited.Store(c.Limited())
 	}
 
 	if h.qlogger != nil {

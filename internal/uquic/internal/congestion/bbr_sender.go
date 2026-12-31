@@ -59,6 +59,7 @@ type bbrSender struct {
 	cycleAt monotime.Time
 
 	lineLost, lineAll protocol.ByteCount // without rounds that have overfilled a queue
+	walls             int                // judgements that have found most of it lost: the sender has run into a limit
 
 	roundRTT    time.Duration // the smallest
 	drops       int           // rounds in a row that have lost a lot
@@ -108,6 +109,7 @@ const (
 	bbrCeilingCut    = 0.85 // at most at once
 	bbrCeilingRounds = 3
 	bbrCeilingStep   = 0.02
+	bbrWalls         = 2 // one may be a moment without a network
 )
 
 var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
@@ -143,6 +145,10 @@ func (b *bbrSender) LineLoss() float64 {
 	}
 	return float64(b.lineLost) / float64(b.lineAll)
 }
+
+// Limited tells that something on the way drops what is above a limit. Whoever starts fast runs into it like into a wall and
+// loses a large part, and then only little. A bad line loses about the same at any speed.
+func (b *bbrSender) Limited() bool { return b.walls >= bbrWalls && b.LineLoss() < bbrGuardLoss/2 }
 
 // SetLineSpeed gives the sender a source of knowledge about the line, in bytes per second.
 func (b *bbrSender) SetLineSpeed(known func() float64) { b.known = known }
@@ -291,7 +297,11 @@ func (b *bbrSender) endRound(limited bool, now monotime.Time) {
 	b.judged.got += got
 	b.judged.passed += passed
 	if j := b.judged; j.lost+j.got >= bbrJudgeCeiling*b.mss { // on a slow line that takes several rounds
-		b.adjustCeiling(float64(j.lost)/float64(j.lost+j.got), float64(j.got)/max(j.passed.Seconds(), 1e-3))
+		part := float64(j.lost) / float64(j.lost+j.got)
+		b.adjustCeiling(part, float64(j.got)/max(j.passed.Seconds(), 1e-3))
+		if part > bbrGuardLoss {
+			b.walls++
+		}
 		b.judged.lost, b.judged.got, b.judged.passed = 0, 0, 0
 	}
 	if tooMuch {

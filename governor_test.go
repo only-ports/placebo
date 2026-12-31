@@ -20,6 +20,7 @@ type pretended struct {
 	slow    float64 // what the application has per second, 0 means enough
 
 	restarts int
+	busy     time.Duration
 	pacing   float64
 	queue    []time.Duration // at every step
 }
@@ -39,6 +40,7 @@ func (p *pretended) step(d time.Duration) {
 		speed = min(speed, p.slow)
 	}
 	p.sent += speed * (1 - p.loss) * d.Seconds()
+	p.busy += d
 	p.arrived = min(p.sent, p.arrived+p.rate*d.Seconds())
 	p.past = append(p.past, arrival{time.Now(), p.arrived})
 	for len(p.past) > 1 && time.Since(p.past[1].at) >= p.rtt {
@@ -58,7 +60,7 @@ func (p *pretended) look() (lineState, bool) {
 	}
 	all := p.sent / (1 - p.loss) / 1400
 	return lineState{waiting: int64(p.sent - acked), delivered: uint64(acked), minRTT: p.rtt, rtt: p.rtt + p.waits(),
-		packets: uint32(all), repeated: uint32(all * p.loss)}, true
+		packets: uint32(all), repeated: uint32(all * p.loss), busy: p.busy}, true
 }
 
 func (p *pretended) restart() { p.restarts++ }
@@ -123,6 +125,24 @@ func TestGovernorLearnsAndGrows(t *testing.T) {
 		line.transfer(g, 3*time.Second)
 		if g.best < 0.95*line.rate {
 			t.Errorf("%.0f Mbit/s of 700", g.best*8/1e6)
+		}
+	})
+}
+
+// On a limit that is far too low the kernel takes the next piece only after many round trips. The limit has to go all the same.
+func TestGovernorDoesNotGetStuck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := &pretended{rate: 300e6 / 8, rtt: 30 * time.Millisecond}
+		g := &governor{line: line}
+		g.learn(5e6/8, line.rtt)
+		for start := time.Now(); time.Since(start) < 5*time.Second; {
+			g.pass()
+			for from := line.sent; line.sent < from+128<<10; {
+				line.step(time.Millisecond)
+			}
+		}
+		if g.best < 0.9*line.rate {
+			t.Errorf("%.0f Mbit/s of 300", g.best*8/1e6)
 		}
 	})
 }

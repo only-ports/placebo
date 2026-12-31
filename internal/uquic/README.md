@@ -11,6 +11,7 @@ What is different here:
   loses 1% of packets it sends a few percent of what the line can carry. `bbr_sender_test.go` runs it over made-up lines.
 - The sender can be told how fast the line is if another connection has found out (`Conn.SetLineSpeed`), and it knows when the
   application has nothing to send (`AppLimited`).
+- It tells a network that drops what is above a limit from a line that loses packets by itself (`ConnectionStats.Limited`).
 - A client acknowledges as rarely as Chrome does: every second packet at first, every tenth after a hundred
   (`received_packet_tracker.go`).
 - `Conn.Ping` asks the other side for a sign of life. `Conn.Trust` lets a peer send more than the transport parameters have said,

@@ -197,8 +197,11 @@ func together(small, big pipe) {
 		return
 	}
 	if q := a.connection(); q != nil {
+		known := q.ConnectionStats()
+		if known.Limited {
+			return // that is the speed of a limit for QUIC, and the other one is too much for it
+		}
 		if b.h.pace != nil {
-			known := q.ConnectionStats()
 			b.h.pace.learn(float64(known.Bandwidth), known.MinRTT)
 		}
 		q.SetLineSpeed(b.h.speed)
@@ -386,7 +389,9 @@ func betterHere(q *quic.Conn) bool {
 	}
 	s := q.ConnectionStats()
 	speed := float64(s.Bandwidth)
-	return s.LineLoss > muchLost && speed < slowLine || speed*s.MinRTT.Seconds() > kernelHolds()
+	// Some networks know QUIC and let only a little of it through. TCP may be much faster there, and is no worse when
+	// the limit is for everything.
+	return s.LineLoss > muchLost && speed < slowLine && !s.Limited || speed*s.MinRTT.Seconds() > kernelHolds()
 }
 
 // h3Way is a connection of a client.
