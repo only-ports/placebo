@@ -179,11 +179,13 @@ A side may use both streams for a while: the old one goes on with the next part 
 comes after that part already goes through the new one. A new TCP connection needs some round trips to get up to speed, and
 this way nobody waits for it. Four round trips of data are a good size for that part.
 
-When to move is up to the client. In HTTP/2 a good moment is when a direction has carried 1 MB without a pause. In HTTP/3 it
-is when all streams together have carried 4 MB and that has taken 10 round trips, because something short is over sooner
-where it is. A server refuses with code `3` to take a stream from HTTP/3 to HTTP/2 when that would make it slower: if its
-kernel has no BBR, if more than one of 200 packets is lost on a line of less than 150 Mbit/s, or if the line holds more than
-the buffer of a TCP connection.
+When to move is up to the client. In HTTP/2 a good moment is when a direction has carried 1 MB without a pause. In HTTP/3 it is
+when all streams together have carried 4 MB and that has taken 10 round trips, because something short is over sooner where it is.
+Then a stream may leave that has carried 1 MB itself, or 128 KB for ten round trips and at least half a second: many streams on a
+slow line get little each. A client that has seen TCP carry much more than HTTP/3 on a network need not wait for the others there:
+128 KB are enough until the network changes, or for some minutes. A server refuses with code `3` to take a stream from HTTP/3 to
+HTTP/2 when that would make it slower: if its kernel has no BBR, if more than one of 200 packets is lost on a line of less than
+150 Mbit/s, or if the line holds more than the buffer of a TCP connection.
 
 Some networks recognize QUIC and let only a little of it through, and that looks like a line that loses packets. The server tells
 them apart by the start of a transfer: a limit drops most of what comes too fast and little of the rest, a bad line drops the
@@ -209,14 +211,15 @@ outside, without any key. The numbers are from connections of Chrome 159 to a te
   from the start.
 - **HTTP/2.** The preface, the settings (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`,
   `MAX_HEADER_LIST_SIZE` 262144) and one window update for the connection go in one record of 92 bytes. Then the client sends
-  window updates only when it has read 3 MB of a stream or 7.5 MB of the connection, each in a record of its own. That makes
-  less than one record per 2 MB of a download. Usual HTTP libraries send more than a hundred, and nothing gives a client away
-  as easily. The sizes of the windows are not visible, so they may be larger than those of the browser.
-- **QUIC.** Two first packets of 1250 bytes with the numbers 1 and 2, connection IDs of 8 and 0 bytes. The first one has the
-  first 55 to 86 bytes of the ClientHello and its end, half of it in all, the second one the middle, both in pieces, with 2 to
-  10 `PING` frames and padding between them in any order. The order of extensions and of transport parameters is random. The
-  client does not acknowledge the first packet of the server on its own, never sends packets of more than 1250 bytes, and
-  acknowledges every second packet at first and every tenth after a hundred.
+  window updates when it has read 3 MB of a stream or 7.5 MB of the connection, or after 5 seconds, each in a record of its
+  own. That makes less than one record per 2 MB of a download. Usual HTTP libraries send more than a hundred, and nothing
+  gives a client away as easily. The sizes of the windows are not visible, so they may be larger than those of the browser.
+- **QUIC.** Only what Chrome does is known here, so a client that looks like another browser uses HTTP/2 alone. Two first
+  packets of 1250 bytes with the numbers 1 and 2, connection IDs of 8 and 0 bytes. The first one has the first 55 to 86 bytes
+  of the ClientHello and its end, half of it in all, the second one the middle, both in pieces, with 2 to 10 `PING` frames and
+  padding between them in any order. The order of extensions and of transport parameters is random. The client does not
+  acknowledge the first packet of the server on its own, never sends packets of more than 1250 bytes, and acknowledges every
+  second packet at first and every tenth after a hundred.
 - **The server.** Strangers can open a connection and read everything the server says first: the settings and windows of HTTP/2,
   the transport parameters of QUIC, and the order of all that. It should be what the usual server says that it pretends to be.
   If clients need larger windows, the server tells them after the first request with a valid signature.

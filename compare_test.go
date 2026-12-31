@@ -66,6 +66,9 @@ func TestClientMeasuresTCP(t *testing.T) {
 				})
 			}
 			all.Wait()
+			if state := w.client.Status().QUIC; (state == QUICSlow) != want || state == QUICUnknown {
+				t.Errorf("QUIC: %q", state)
+			}
 			if n := byTCP.watch.in.Load(); n < compareChecks*maxCheck || n > compareChecks*maxCheck*3/2 {
 				t.Errorf("measuring once took %d bytes", n)
 			}
@@ -82,4 +85,54 @@ func TestClientMeasuresTCP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Many transfers share a slow line, and each of them gets little. They leave all the same, and whoever comes later does not wait.
+func TestManySlowTransfersAreBig(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &pool{t: DefaultClientTuning()}
+		quic, tcp := &carrier{addr: quicPrefix + "a", rtt: 30 * time.Millisecond}, &carrier{addr: "a", rtt: 30 * time.Millisecond}
+		newStream := func() *stream {
+			return &stream{client: &Client{pool: p}, id: streamID{1}, meter: &meter{}, carrier: quic}
+		}
+		// leaves tells when the first of them does, at a speed of all together in bytes per second.
+		leaves := func(count int, speed float64) time.Duration {
+			quic.down = run{}
+			start, all := time.Now(), []*stream{}
+			for range count {
+				all = append(all, newStream())
+			}
+			for time.Since(start) < 20*time.Second {
+				time.Sleep(10 * time.Millisecond)
+				for _, s := range all {
+					if s.isBig(quic, &s.meter.down, &quic.down, int(speed/100)/count) {
+						return time.Since(start)
+					}
+				}
+			}
+			return 0
+		}
+		if got := leaves(16, 4e6); got < 500*time.Millisecond || got > 1500*time.Millisecond {
+			t.Error("sixteen leave after", got)
+		}
+		if got := leaves(16, 60e6); got < 300*time.Millisecond {
+			t.Error("a page with pictures leaves after", got)
+		}
+		p.learn(4e6, 5e6)
+		if p.knowsFaster() {
+			t.Error("a little faster is not worth it")
+		}
+		p.learn(4e6, 30e6)
+		if got := leaves(16, 4e6); got == 0 || got > 600*time.Millisecond {
+			t.Error("the next ones leave after", got)
+		}
+		s := newStream()
+		if s.isBig(tcp, &s.meter.down, &tcp.down, 512<<10) {
+			t.Error("small in TCP")
+		}
+		time.Sleep(p.t.Penalty)
+		if p.knowsFaster() {
+			t.Error("it is not known for ever")
+		}
+	})
 }

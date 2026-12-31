@@ -64,7 +64,7 @@ type meter struct {
 func (m *meter) grows(t ClientTuning) bool {
 	recent := time.Now().Add(-t.Pause).UnixNano()
 	for _, r := range []*run{&m.down, &m.up} {
-		if !m.udp && r.bytes.Load() > t.Heavy/8 && r.last.Load() > recent {
+		if !m.udp && r.bytes.Load() > t.Heavy/partOfHeavy && r.last.Load() > recent {
 			return true
 		}
 	}
@@ -166,13 +166,14 @@ type pool struct {
 	round    *round               // the first connection is being opened
 	rounds   failures
 
-	doneIn, doneOut atomic.Int64 // traffic of closed connections
-	lastOpen        atomic.Int64 // nanoseconds the last connection took to open
-	quicRTT         atomic.Int64 // nanoseconds, of the last connection by HTTP/3
+	done     [2]Carried   // by closed connections: HTTP/2 and HTTP/3; guarded by mu
+	lastOpen atomic.Int64 // nanoseconds the last connection took to open
+	quicRTT  atomic.Int64 // nanoseconds, of the last connection by HTTP/3
 
 	wide bool // one TCP connection is not enough for the line; guarded by mu
 
-	compared *comparison // the last one on this network; guarded by mu
+	compared    *comparison  // the last one on this network; guarded by mu
+	fasterUntil atomic.Int64 // unix nanoseconds; big transfers know until then that TCP is much faster here
 }
 
 // round is one try to open the first connection, for everybody who needs it: a
@@ -211,8 +212,9 @@ func (p *pool) forget(c *carrier) {
 	n := len(p.carriers)
 	p.carriers = slices.DeleteFunc(p.carriers, func(x *carrier) bool { return x == c })
 	if len(p.carriers) < n {
-		p.doneIn.Add(c.watch.in.Load())
-		p.doneOut.Add(c.watch.out.Load())
+		done := &p.done[kindOf(c)]
+		done.In += c.watch.in.Load()
+		done.Out += c.watch.out.Load()
 	}
 	c.settled()
 	go c.close() // a frozen one takes its time
@@ -267,6 +269,7 @@ func (p *pool) reset() {
 	p.quicRTT.Store(0)
 	p.wide = false
 	p.compared = nil
+	p.fasterUntil.Store(0)
 }
 
 // close is a reset after which nothing opens any more.
@@ -326,20 +329,69 @@ type Status struct {
 	Streams     int
 	In, Out     int64         // bytes on the wire since the client was made
 	Took        time.Duration // to open the last connection
+
+	ByHTTP2, ByHTTP3 Carried // the same taken apart: over TCP and over UDP
+	QUIC             QUICState
+}
+
+// Carried is what one kind of connections does.
+type Carried struct {
+	Connections int // now
+	In, Out     int64
+}
+
+// QUICState is how the network treats HTTP/3.
+type QUICState string
+
+const (
+	QUICUnknown QUICState = ""        // it was not tried, or can not be used with this server
+	QUICWorks   QUICState = "works"   // and big transfers go by TCP, because that costs less work
+	QUICSlow    QUICState = "slow"    // TCP is much faster there, so big transfers leave as soon as they can
+	QUICBlocked QUICState = "blocked" // it does not get through, everything goes by TCP
+)
+
+func kindOf(c *carrier) int {
+	if c.quic() {
+		return 1
+	}
+	return 0
+}
+
+// quicState is called with the lock.
+func (p *pool) quicState() QUICState {
+	if len(p.cfg.QUIC) == 0 {
+		return QUICUnknown
+	}
+	if p.knowsFaster() {
+		return QUICSlow
+	}
+	if slices.ContainsFunc(p.carriers, (*carrier).quic) {
+		return QUICWorks
+	}
+	for _, a := range p.cfg.QUIC {
+		if time.Until(p.avoid[quicPrefix+a]) <= 0 {
+			return QUICUnknown
+		}
+	}
+	return QUICBlocked
 }
 
 func (p *pool) status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	st := Status{Browser: p.browsers[0].Family, Connections: len(p.carriers), In: p.doneIn.Load(), Out: p.doneOut.Load(),
-		Took: time.Duration(p.lastOpen.Load())}
+	st := Status{Browser: p.browsers[0].Family, Connections: len(p.carriers), Took: time.Duration(p.lastOpen.Load()), QUIC: p.quicState()}
+	by := p.done
 	for _, c := range p.carriers {
 		st.Address, st.Browser = c.addr, c.browser
 		st.HTTP3 = st.HTTP3 || c.quic()
 		st.Streams += len(c.streams)
-		st.In += c.watch.in.Load()
-		st.Out += c.watch.out.Load()
+		one := &by[kindOf(c)]
+		one.Connections++
+		one.In += c.watch.in.Load()
+		one.Out += c.watch.out.Load()
 	}
+	st.ByHTTP2, st.ByHTTP3 = by[0], by[1]
+	st.In, st.Out = by[0].In+by[1].In, by[0].Out+by[1].Out
 	return st
 }
 

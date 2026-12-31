@@ -22,7 +22,7 @@ type governor struct {
 	full   bool // the end of the line has been found
 	cycle  int  // of governorCycle
 	late   int  // rounds with a long queue
-	told   bool // the speed is from another connection
+	told   int  // the speed is from another connection, for so many rounds more
 
 	judged lineState // when losses were looked at last
 	lost   float64   // part of the packets
@@ -58,6 +58,8 @@ const (
 	governorIdle   = time.Second
 	governorNear   = 3 * time.Millisecond // there is no queue worth the trouble between machines so close
 	governorPiece  = 5 * time.Millisecond // of the line, how much is written at once
+	governorTrust  = 2                    // times the speed that another connection tells
+	governorTold   = 12                   // rounds to get up to it
 )
 
 // governorCycle is what a transfer sends in one round after the other, times the speed of
@@ -92,7 +94,8 @@ func (g *governor) begins() {
 }
 
 // learn tells the governor what another connection has found out about the line, so that it
-// does not have to fill the queue once to find it.
+// does not have to fill the queue once to find it. The other one may have been held down, so
+// this one begins faster than that: if the line takes it, there is no limit any more.
 func (g *governor) learn(speed float64, minRTT time.Duration) {
 	if speed <= 0 || minRTT < governorNear {
 		return
@@ -104,8 +107,8 @@ func (g *governor) learn(speed float64, minRTT time.Duration) {
 	}
 	g.begun, g.lastAt = time.Now(), time.Now()
 	g.best, g.rates, g.full, g.cycle, g.extra = speed, []float64{speed}, true, governorCruise, 1
-	g.told = true
-	g.line.pace(speed)
+	g.told = governorTold
+	g.line.pace(governorTrust * speed)
 }
 
 // others takes the limit away when others than big transfers have something to send.
@@ -177,8 +180,11 @@ func (g *governor) pass() {
 		g.line.restart()
 		return
 	}
-	if g.told && rate > g.best*0.85 { // so fast is this connection too, now see if there is more
-		g.told, g.cycle = false, governorOpens
+	if g.told > 0 {
+		if g.told--; rate < g.best*0.85 && !queued {
+			return // it still gets up to speed
+		}
+		g.told, g.cycle = 0, governorDrains // so much and no more
 	}
 	if g.cycle == 0 && g.late > 0 {
 		g.cycle = governorDrains

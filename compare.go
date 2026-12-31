@@ -22,11 +22,13 @@ const (
 )
 
 // knowsFaster is what has been found out lately.
-func (p *pool) knowsFaster() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	c := p.compared
-	return c != nil && over(c.done) && c.isFaster && time.Since(c.at) < p.t.Penalty
+func (p *pool) knowsFaster() bool { return time.Now().UnixNano() < p.fasterUntil.Load() }
+
+// learn compares what transfers have got by QUIC with what the same ones get by TCP, in bytes per second.
+func (p *pool) learn(quic, tcp float64) {
+	if quic > 0 && tcp > compareTimes*quic && !p.knowsFaster() {
+		p.fasterUntil.Store(time.Now().Add(p.t.Penalty).UnixNano())
+	}
 }
 
 // isFaster measures if a connection by TCP is much faster than what a transfer gets in the one by QUIC right now. One answer
@@ -42,8 +44,10 @@ func (c *Client) isFaster(tcp, quic *carrier) bool {
 	}
 	p.mu.Unlock()
 	if isOld {
-		speed := quic.down.speed()
-		last.isFaster = speed > 0 && c.measure(tcp) > compareTimes*speed
+		if speed := quic.down.speed(); speed > 0 {
+			p.learn(speed, c.measure(tcp))
+		}
+		last.isFaster = p.knowsFaster()
 		close(last.done)
 	}
 	<-last.done

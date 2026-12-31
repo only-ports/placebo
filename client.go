@@ -263,7 +263,8 @@ type stream struct {
 	counted atomic.Bool // as a big transfer where it has moved to
 
 	mu    sync.Mutex
-	other *carrier // that it goes on in
+	other *carrier                // that it goes on in
+	now   atomic.Pointer[carrier] // the same once it is there, or nil
 	ended bool
 }
 
@@ -296,20 +297,34 @@ func (s *stream) goTo(c *carrier) {
 		}
 		return
 	}
+	s.now.Store(c)
 	s.moved.Store(true)
 }
 
 // received is called for everything that comes. Whether it is better to move is known to
 // the server, which sends it.
 func (s *stream) received(n int) {
-	if s.isBig(&s.meter.down, &s.carrier.down, n) {
+	c := s.place()
+	if s.isBig(c, &s.meter.down, &c.down, n) {
 		s.move()
 	}
+	if c != s.carrier && s.carrier.quic() {
+		s.client.pool.learn(s.carrier.down.speed(), c.down.speed())
+	}
+}
+
+// place is the connection that carries the stream now.
+func (s *stream) place() *carrier {
+	if c := s.now.Load(); c != nil {
+		return c
+	}
+	return s.carrier
 }
 
 // sent is called for everything that goes.
 func (s *stream) sent(n int) {
-	if s.isBig(&s.meter.up, &s.carrier.up, n) {
+	c := s.place()
+	if s.isBig(c, &s.meter.up, &c.up, n) {
 		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic, false) {
 			s.move()
 		}
@@ -320,16 +335,30 @@ func (s *stream) sent(n int) {
 //
 // HTTP/3 costs more work, but a new TCP connection needs some round trips to get up to
 // speed. So a transfer leaves only when it has gone on for so long that this does not
-// matter much, together with the others next to it.
-func (s *stream) isBig(own, all *run, n int) bool {
+// matter much, together with the others next to it. When many share a slow line, each of them
+// gets little and is still a part of something big. And where TCP is known to be much faster,
+// there is nothing to wait for.
+func (s *stream) isBig(c *carrier, own, all *run, n int) bool {
 	t := s.client.pool.t
-	big := own.add(n, t.Pause) >= t.Heavy
-	together := all.add(n, t.Pause)
-	if s.carrier.quic() && (together < t.HeavyQUIC || all.lasts() < startsWorth*s.carrier.rtt) {
+	bytes, together := own.add(n, t.Pause), all.add(n, t.Pause)
+	long := startsWorth * c.rtt
+	switch {
+	case s.id == (streamID{}) || s.meter.udp || bytes < t.Heavy/partOfHeavy:
 		return false
+	case !c.quic():
+		return bytes >= t.Heavy
+	case s.client.pool.knowsFaster():
+		return true
 	}
-	return big && s.id != (streamID{}) && !s.meter.udp
+	return together >= t.HeavyQUIC && all.lasts() >= long && (bytes >= t.Heavy || own.lasts() >= max(long, partLasts))
 }
+
+// What a stream has to carry itself when it counts together with others, and for how long: a page
+// with many pictures is over sooner.
+const (
+	partOfHeavy = 8
+	partLasts   = 500 * time.Millisecond
+)
 
 // startsWorth is how many round trips a transfer has to last before it may change to a
 // connection that starts anew.
