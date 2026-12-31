@@ -3,6 +3,8 @@ package placebo
 import (
 	"sync"
 	"time"
+
+	quic "github.com/only-ports/placebo/internal/uquic"
 )
 
 // A new TCP connection needs some round trips to get up to speed. When a big transfer
@@ -30,6 +32,9 @@ func overlapFor(p pipe) overlap {
 	})
 	if !ok {
 		return overlap{}
+	}
+	if _, isQUIC := p.(interface{ connection() *quic.Conn }); isQUIC && !kernelHasBBR() {
+		return overlap{} // the usual TCP takes the queue that both make for the end of the line, and stays slow for seconds
 	}
 	conn, speed, rtt := l.line()
 	return overlap{min(int(speed*rtt.Seconds()*overlapRounds), overlapMost), conn}

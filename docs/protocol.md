@@ -187,6 +187,11 @@ slow line get little each. A client that has seen TCP carry much more than HTTP/
 HTTP/2 when that would make it slower: if its kernel has no BBR, if more than one of 200 packets is lost on a line of less than
 150 Mbit/s, or if the line holds more than the buffer of a TCP connection.
 
+For an upload the client decides that by itself. If its kernel has no BBR, TCP slows down after every lost packet and needs
+seconds to recover, five to ten on a fast line. So the upload leaves only when it is faster than 150 Mbit/s, no packet was lost for that long, the losses
+before were not more frequent, and the client can limit the speed of TCP to keep the queue short. Otherwise it stays in HTTP/3.
+It does not use both streams for a while then: such a TCP takes the queue that they make together for the end of the line.
+
 Some networks recognize QUIC and let only a little of it through, and that looks like a line that loses packets. The server tells
 them apart by the start of a transfer: a limit drops most of what comes too fast and little of the rest, a bad line drops the
 same part at any speed. Where there is a limit, the stream may leave.

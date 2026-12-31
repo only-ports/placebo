@@ -48,6 +48,9 @@ func (r *run) add(n int, pause time.Duration) int64 {
 
 func (r *run) lasts() time.Duration { return time.Duration(r.last.Load() - r.begun.Load()) }
 
+// average is in bytes per second. Unlike speed it does not take what has only filled buffers for the speed of the line.
+func (r *run) average() float64 { return float64(r.bytes.Load()) / max(r.lasts().Seconds(), 1e-3) }
+
 // speed is in bytes per second, 0 if it is too short to tell.
 func (r *run) speed() float64 { return float64(r.best.Load()) }
 

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	quic "github.com/only-ports/placebo/internal/uquic"
 )
 
 // udpRelay is a network path for HTTP/3 that can stop passing packets.
@@ -438,4 +440,75 @@ func TestStoppedServerSaysGoodbye(t *testing.T) {
 		}
 		c.Close()
 	}
+}
+
+func TestCubicRecovers(t *testing.T) {
+	for _, c := range []struct {
+		mbit float64
+		rtt  time.Duration
+		want time.Duration
+	}{{20, 30 * time.Millisecond, 3400 * time.Millisecond}, {100, 30 * time.Millisecond, 5900 * time.Millisecond}, {300, 60 * time.Millisecond, 10600 * time.Millisecond}} {
+		if got := cubicRecovers(c.mbit*1e6/8, c.rtt); (got - c.want).Abs() > 100*time.Millisecond {
+			t.Errorf("%v Mbit/s, %v: %v, not %v", c.mbit, c.rtt, got, c.want)
+		}
+	}
+}
+
+// Without BBR an upload goes to TCP when the line has lost nothing for long enough, and only then.
+func TestUploadsWithoutBBR(t *testing.T) {
+	withBBR(t, false)
+	old, holds := betterHere, kernelHolds
+	t.Cleanup(func() { betterHere, kernelHolds = old, holds })
+	betterHere = func(*quic.Conn, bool) bool { return false } // the server has it
+	for _, c := range []struct {
+		name             string
+		bad, slow, moves bool
+		holds            float64
+		slowest, atMost  time.Duration
+	}{{"clean line", false, false, true, 1 << 30, 500 * time.Millisecond, 15 * time.Second},
+		{"bad line", true, false, false, 1 << 30, 0, 5 * time.Second},
+		{"slow line", false, true, false, 1 << 30, 0, 5 * time.Second},
+		{"kernel that does not tell", false, false, false, 0, 0, 5 * time.Second}} {
+		t.Run(c.name, func(t *testing.T) {
+			kernelHolds = func() float64 { return c.holds }
+			w, r := quicWorld(t, nil)
+			r.bad.Store(c.bad)
+			s, err := w.dial(t.Context(), drain(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			start, chunk := time.Now(), make([]byte, 16<<10)
+			for time.Since(start) < c.atMost && !s.moved.Load() {
+				if _, err := s.out.Write(chunk); err != nil {
+					t.Fatal(err)
+				}
+				if !c.slow {
+					continue
+				}
+				time.Sleep(4 * time.Millisecond) // some 30 Mbit/s
+			}
+			if s.moved.Load() != c.moves {
+				t.Error("the upload has moved:", !c.moves)
+			}
+			if took := time.Since(start); took < c.slowest {
+				t.Error("it has moved after", took)
+			}
+		})
+	}
+}
+
+// drain takes everything.
+func drain(t *testing.T) string {
+	ln := listen(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c); c.Close() }()
+		}
+	}()
+	return ln.Addr().String()
 }

@@ -480,10 +480,12 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		Bandwidth() float64
 		LineLoss() float64
 		Limited() bool
+		Calm() time.Duration
 	}); ok {
 		h.connStats.Bandwidth.Store(uint64(c.Bandwidth()))
 		h.connStats.LineLoss.Store(uint64(c.LineLoss() * 1e6))
 		h.connStats.Limited.Store(c.Limited())
+		h.connStats.Calm.Store(int64(c.Calm()))
 	}
 
 	if h.qlogger != nil {

@@ -325,7 +325,7 @@ func (s *stream) place() *carrier {
 func (s *stream) sent(n int) {
 	c := s.place()
 	if s.isBig(c, &s.meter.up, &c.up, n) {
-		if w, ok := s.carrier.way.(*h3Way); !ok || !betterHere(w.quic, false) {
+		if w, ok := s.carrier.way.(*h3Way); !ok || !uploadStays(w.quic, &c.up) {
 			s.move()
 		}
 	}

@@ -13,5 +13,6 @@ type ConnectionStats struct {
 	PacketsLost     atomic.Uint64
 	Bandwidth       atomic.Uint64
 	LineLoss        atomic.Uint64 // in a million
+	Calm            atomic.Int64  // nanoseconds
 	Limited         atomic.Bool
 }

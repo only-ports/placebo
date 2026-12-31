@@ -357,3 +357,43 @@ func TestBBR(t *testing.T) {
 		})
 	}
 }
+
+// One long pause between losses does not make a line calm.
+func TestCalm(t *testing.T) {
+	rtt := &utils.RTTStats{}
+	rtt.UpdateRTT(20*time.Millisecond, 0)
+	s := NewBBRSender(rtt, simPacket).(*bbrSender)
+	start, pn := monotime.Now(), protocol.PacketNumber(0)
+	at := func(d time.Duration, lost bool) {
+		s.OnPacketSent(start.Add(d-20*time.Millisecond), simPacket, pn, simPacket, true)
+		s.deliveredTime = start.Add(d)
+		if lost {
+			s.OnCongestionEvent(pn, simPacket, simPacket)
+		} else {
+			s.OnPacketAcked(pn, simPacket, simPacket, start.Add(d))
+		}
+		pn++
+	}
+	want := func(d time.Duration) {
+		t.Helper()
+		if got := s.Calm(); (got - d).Abs() > 50*time.Millisecond {
+			t.Errorf("calm for %v, not %v", got, d)
+		}
+	}
+	want(0)
+	at(20*time.Millisecond, false)
+	at(6*time.Second, false)
+	want(6 * time.Second)
+	at(6*time.Second, true)
+	at(6005*time.Millisecond, true) // the same loss
+	want(0)
+	at(10*time.Second, false)
+	want(4 * time.Second)
+	for _, d := range []time.Duration{11, 12, 13, 14} {
+		at(d*time.Second, true)
+	}
+	at(18*time.Second, false) // four seconds, but it was one a second before
+	want(7 * time.Second / 4)
+	at(60*time.Second, false)
+	want(49 * time.Second / 4)
+}

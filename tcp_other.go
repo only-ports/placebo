@@ -11,6 +11,6 @@ func useBBR(_, _ string, _ syscall.RawConn) error { return nil }
 
 var kernelHasBBR = func() bool { return false }
 
-func kernelHolds() float64 { return 0 }
+var kernelHolds = func() float64 { return 0 }
 
 func tune(net.Conn) {}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -393,6 +394,31 @@ var betterHere = func(q *quic.Conn, isTCPFaster bool) bool {
 	// Some networks know QUIC and let only a little of it through. TCP may be much faster there, and is no worse when
 	// the limit is for everything.
 	return s.LineLoss > muchLost && speed < slowLine && !s.Limited && !isTCPFaster || speed*s.MinRTT.Seconds() > kernelHolds()
+}
+
+// uploadStays is the same for what a client sends. Without BBR its TCP sends a third less after every lost packet and needs
+// seconds to get back, but on a fast line that loses nothing it is several times cheaper than QUIC, whose limit there is
+// the processor. A stream can not come back, so the line has to prove itself first.
+func uploadStays(q *quic.Conn, up *run) bool {
+	if kernelHasBBR() {
+		return betterHere(q, false)
+	}
+	s := q.ConnectionStats()
+	speed := up.average()
+	if speed < slowLine {
+		return true // there is nothing to win, and the line may get worse later
+	}
+	if speed*s.MinRTT.Seconds() > kernelHolds() { // or the kernel does not tell, and nothing would keep the queue short
+		return true
+	}
+	return min(up.lasts(), s.Calm) < cubicRecovers(speed, s.MinRTT)
+}
+
+// cubicRecovers is how long the usual congestion control of TCP takes to get back to a speed after one loss (RFC 9438). If
+// losses are rarer than that, it hardly notices them.
+func cubicRecovers(speed float64, rtt time.Duration) time.Duration {
+	const packet, cut, growth = 1400, 0.3, 0.4
+	return time.Duration(math.Cbrt(speed*rtt.Seconds()/packet*cut/growth) * float64(time.Second))
 }
 
 // h3Way is a connection of a client.

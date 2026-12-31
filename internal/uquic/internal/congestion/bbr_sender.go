@@ -62,6 +62,9 @@ type bbrSender struct {
 	lineLost, lineAll protocol.ByteCount // without rounds that have overfilled a queue
 	walls             int                // judgements that have found most of it lost: the sender has run into a limit
 
+	begun  monotime.Time
+	lostAt [bbrCalmLosses]monotime.Time // the last times when packets were lost, the newest first
+
 	roundRTT    time.Duration // the smallest
 	drops       int           // rounds in a row that have lost a lot
 	lostInRound protocol.ByteCount
@@ -112,6 +115,7 @@ const (
 	bbrCeilingRounds = 3
 	bbrCeilingStep   = 0.02
 	bbrWalls         = 2 // one may be a moment without a network
+	bbrCalmLosses    = 4
 )
 
 var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
@@ -155,6 +159,27 @@ func (b *bbrSender) LineLoss() float64 {
 // Limited tells that something on the way drops what is above a limit. Whoever starts fast runs into it like into a wall and
 // loses a large part, and then only little. A bad line loses about the same at any speed.
 func (b *bbrSender) Limited() bool { return b.walls >= bbrWalls && b.LineLoss() < bbrGuardLoss/2 }
+
+// Calm is how long the line goes without a loss: since the last one, and between the last few on average. One long pause
+// may be luck, and a transfer that goes on for minutes meets it sooner or later.
+func (b *bbrSender) Calm() time.Duration {
+	calm := b.deliveredTime.Sub(b.begun)
+	for i, at := range b.lostAt {
+		if at.IsZero() {
+			break
+		}
+		calm = min(calm, b.deliveredTime.Sub(at)/time.Duration(i+1))
+	}
+	return max(calm, 0)
+}
+
+// noteLoss remembers when it was. What is lost within a round trip is one loss.
+func (b *bbrSender) noteLoss(now monotime.Time) {
+	if last := b.lostAt[0]; last.IsZero() || now.Sub(last) > b.rtt.SmoothedRTT() {
+		copy(b.lostAt[1:], b.lostAt[:])
+	}
+	b.lostAt[0] = now
+}
 
 // SetLineSpeed gives the sender a source of knowledge about the line, in bytes per second.
 func (b *bbrSender) SetLineSpeed(known func() float64) { b.known = known }
@@ -219,6 +244,9 @@ func (b *bbrSender) OnPacketSent(now monotime.Time, inFlight protocol.ByteCount,
 	b.budget, b.budgetTime = max(0, left-size), now
 	if !counted {
 		return
+	}
+	if b.begun.IsZero() {
+		b.begun = now
 	}
 	if inFlight <= size { // nothing was on the way: a new interval
 		b.firstSent, b.deliveredTime = now, now
@@ -469,6 +497,9 @@ func (b *bbrSender) updateWindow(acked protocol.ByteCount) {
 func (b *bbrSender) OnCongestionEvent(pn protocol.PacketNumber, lost, _ protocol.ByteCount) {
 	b.inFlight = max(0, b.inFlight-lost)
 	b.lostInRound += lost
+	if lost > 0 {
+		b.noteLoss(b.deliveredTime) // losses are noticed when something later arrives
+	}
 	b.sent.take(pn)
 }
 

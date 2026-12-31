@@ -838,6 +838,8 @@ type ConnectionStats struct {
 	LineLoss float64
 	// Limited tells that something on the way drops what is above a limit, and that this is where the losses come from.
 	Limited bool
+	// Calm is how long the line goes without losing a packet, since the last one and on average of the last few.
+	Calm time.Duration
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -856,6 +858,7 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		Bandwidth:       c.connStats.Bandwidth.Load(),
 		LineLoss:        float64(c.connStats.LineLoss.Load()) / 1e6,
 		Limited:         c.connStats.Limited.Load(),
+		Calm:            time.Duration(c.connStats.Calm.Load()),
 	}
 }
 
