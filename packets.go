@@ -2,6 +2,7 @@ package placebo
 
 import (
 	"net"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -25,6 +26,10 @@ type packetSocket struct {
 const (
 	gatherFrom = 3 // packets in a millisecond
 	gatherFor  = 500 * time.Microsecond
+
+	// Everywhere else, on Android too, ReadBatch returns one packet at a time. A pause before each of them
+	// would only limit the speed.
+	readsMany = runtime.GOOS == "linux"
 )
 
 func newPacketSocket(c *net.UDPConn, connected bool, w *watch) *packetSocket {
@@ -33,7 +38,7 @@ func newPacketSocket(c *net.UDPConn, connected bool, w *watch) *packetSocket {
 
 // ReadBatch is called by QUIC where the system can read many packets at once.
 func (s *packetSocket) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
-	if s.flow > gatherFrom {
+	if readsMany && len(ms) > 1 && s.flow > gatherFrom {
 		time.Sleep(gatherFor)
 	}
 	n, err := s.batch.ReadBatch(ms, flags)
