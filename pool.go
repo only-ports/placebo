@@ -978,7 +978,8 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 		}
 		return take(from)
 	}
-	for first := true; ; first = false {
+	// Transfers that leave together all wait for the same connection. On a wide line the second of them wants one more.
+	for opened := 0; ; opened++ {
 		var best *carrier
 		tcp := 0
 		for _, c := range p.carriers {
@@ -990,13 +991,13 @@ func (p *pool) place(from *carrier, m *meter) *carrier {
 				best = c
 			}
 		}
-		if best != nil && (best.big == 0 || !p.wide || tcp >= p.cfg.Connections || !first) {
+		if best != nil && (best.big == 0 || !p.wide || tcp >= p.cfg.Connections) {
 			return take(best)
 		}
-		if !first {
-			return nil
+		var opening <-chan struct{}
+		if opened < p.cfg.Connections {
+			opening = p.extra(true)
 		}
-		opening := p.extra(true)
 		if opening == nil {
 			if best == nil {
 				return nil

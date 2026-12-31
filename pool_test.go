@@ -771,3 +771,37 @@ func TestStreamsKeepTheirPlaces(t *testing.T) {
 		return true
 	})
 }
+
+// Transfers that leave HTTP/3 at the same moment do not all end up in the connection that is there first.
+func TestTogetherOnWideLine(t *testing.T) {
+	for wide, want := range map[bool]int{true: 2, false: 1} {
+		w, _ := quicWorld(t, nil)
+		if err := w.roundTrip(t, echoServer(t), 100); err != nil {
+			t.Fatal(err)
+		}
+		w.pool.mu.Lock()
+		w.pool.wide = wide
+		quic := w.pool.carriers[0]
+		w.pool.mu.Unlock()
+		var all sync.WaitGroup
+		for range 8 {
+			all.Go(func() {
+				if w.pool.place(quic, &meter{}) == nil {
+					t.Error("there is no place")
+				}
+			})
+		}
+		all.Wait()
+		w.pool.mu.Lock()
+		tcp, most := 0, 0
+		for _, c := range w.pool.carriers {
+			if !c.quic() {
+				tcp, most = tcp+1, max(most, c.big)
+			}
+		}
+		w.pool.mu.Unlock()
+		if tcp != want || most != 8/want {
+			t.Errorf("wide %v: %d connections, up to %d in one", wide, tcp, most)
+		}
+	}
+}
