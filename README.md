@@ -55,16 +55,16 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
-  <img src="docs/images/speed-light.svg" alt="Placebo against VLESS and REALITY: an HTTPS site 140 and 247 ms, a page with 40 pictures 413 and 646 ms, the same page with 1% of packets lost 525 and 944 ms" width="100%">
+  <img src="docs/images/speed-light.svg" alt="Placebo against VLESS and REALITY: an HTTPS site 141 and 247 ms, a page with 40 pictures 414 and 644 ms, the same page with 1% of packets lost 469 and 963 ms" width="100%">
 </picture>
 
-Against VLESS + REALITY (Vision, Xray 26.12, BBR on both sides) in Docker over an emulated line of 100 Mbit/s and 60 ms, on
-30 December 2026. Where only the processor matters, REALITY is faster:
+Against VLESS + REALITY (Vision, Xray 26.12.31, BBR on both sides) in Docker over an emulated line of 100 Mbit/s and 60 ms. Medians
+of three runs on 31 December 2026. Where only the processor matters, REALITY is faster:
 
 | | Placebo | VLESS + REALITY |
 |---|---|---|
-| download without a line | 17 Gbit/s | 24 Gbit/s |
-| memory of the server and of the client | 25 and 22 MB | 30 and 38 MB |
+| download without a line | 20 Gbit/s | 23 Gbit/s |
+| memory of the server and of the client | 27 and 21 MB | 30 and 38 MB |
 
 It is a synthetic test on one laptop. Repeat it with [bench/speed.sh](bench/speed.sh).
 
